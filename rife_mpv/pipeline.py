@@ -619,6 +619,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         stats = {
             "heavy_frames": 0,
             "sub_guards": 0,
+            "sub_static_skips": 0,
             "extreme_bypasses": 0,
             "cut_bypasses": 0,
             "cut_spans": 0,
@@ -795,6 +796,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 f1_clean, m1_gpu, comp_m1 = f1, sub_tracker.zero_gpu_mask, None
             else:
                 use0, use1 = sub_tracker.verify_subtitle_pair(fid0, f0, fid1, f1)
+                if sub_tracker.last_pair_static_skip:
+                    with stats_lock:
+                        stats["sub_static_skips"] += 1
                 f0_clean, m0_gpu, comp_m0 = sub_tracker.get_prepared_sub(fid0, f0, use0)
                 f1_clean, m1_gpu, comp_m1 = sub_tracker.get_prepared_sub(fid1, f1, use1)
             sig0 = 1 if comp_m0 is not None else 0

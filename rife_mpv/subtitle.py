@@ -278,8 +278,8 @@ def prepare_clean_subtitle_frame(
 
     ry = np.flatnonzero(m_inp.any(axis=1))
     cx = np.flatnonzero(m_inp.any(axis=0))
-    by0, by1 = max(0, int(ry[0]) - 4), min(m_inp.shape[0], int(ry[-1]) + 5)
-    bx0, bx1 = max(0, int(cx[0]) - 4), min(m_inp.shape[1], int(cx[-1]) + 5)
+    by0, by1 = max(0, int(ry[0]) - 8), min(m_inp.shape[0], int(ry[-1]) + 9)
+    bx0, bx1 = max(0, int(cx[0]) - 8), min(m_inp.shape[1], int(cx[-1]) + 9)
 
     sub_p = frame_u8[0, y0 + by0 * 2 : y0 + by1 * 2 : 2, x0 + bx0 * 2 : x0 + bx1 * 2 : 2, :]
     sub_m = m_inp[by0:by1, bx0:bx1]
@@ -292,19 +292,32 @@ def prepare_clean_subtitle_frame(
         p, m = sub_p, sub_m
 
     qh, qw = ph >> 1, pw >> 1
-    # Strict all-4 valid quarter-res cells -> zero outline color bleed into background fill
+    # Strict all-4 valid quarter-res cells + 1px erosion to block dark drop-shadow rim bleed
     q_valid = (~m[0::2, 0::2]) & (~m[1::2, 0::2]) & (~m[0::2, 1::2]) & (~m[1::2, 1::2])
-    q_rgb = np.ascontiguousarray(p[0::2, 0::2, :])
+    p_f = p.astype(np.float32)
+    q_rgb_f = 0.25 * (
+        p_f[0::2, 0::2, :] + p_f[1::2, 0::2, :] + p_f[0::2, 1::2, :] + p_f[1::2, 1::2, :]
+    )
+
+    q_valid_eff = ~_dilate_box(~q_valid, 1)
+    if qh >= 1 and qw >= 1:
+        q_valid_eff[0, :] |= q_valid[0, :]
+        q_valid_eff[-1, :] |= q_valid[-1, :]
+        q_valid_eff[:, 0] |= q_valid[:, 0]
+        q_valid_eff[:, -1] |= q_valid[:, -1]
+    col_no_eroded = ~q_valid_eff.any(axis=0)
+    if col_no_eroded.any():
+        q_valid_eff[:, col_no_eroded] = q_valid[:, col_no_eroded]
 
     rows = np.arange(qh, dtype=np.int32)[:, None]
-    idx_up = np.maximum.accumulate(np.where(q_valid, rows, -1), axis=0)
-    idx_dn = np.minimum.accumulate(np.where(q_valid, rows, qh)[::-1], axis=0)[::-1]
+    idx_up = np.maximum.accumulate(np.where(q_valid_eff, rows, -1), axis=0)
+    idx_dn = np.minimum.accumulate(np.where(q_valid_eff, rows, qh)[::-1], axis=0)[::-1]
     has_up, has_dn = idx_up >= 0, idx_dn < qh
 
-    flat = q_rgb.reshape(qh * qw, 3)
+    flat = q_rgb_f.reshape(qh * qw, 3)
     col_off = np.arange(qw, dtype=np.int32)[None, :]
-    c_up = flat[np.where(has_up, idx_up, 0) * qw + col_off].astype(np.float32)
-    c_dn = flat[np.where(has_dn, idx_dn, qh - 1) * qw + col_off].astype(np.float32)
+    c_up = flat[np.where(has_up, idx_up, 0) * qw + col_off]
+    c_dn = flat[np.where(has_dn, idx_dn, qh - 1) * qw + col_off]
 
     d_up = (rows - idx_up).astype(np.float32)
     d_dn = (idx_dn - rows).astype(np.float32)
@@ -325,13 +338,21 @@ def prepare_clean_subtitle_frame(
             use_c = np.where(il >= 0, il, np.where(ir < qw, ir, 0))
             rec_q = np.where(neither[:, :, None], rec_q[:, use_c, :], rec_q)
 
-    # 1-pass [0.25, 0.5, 0.25] horizontal smooth inside masked cells
-    if qw >= 3:
-        tmp = rec_q.copy()
-        tmp[:, 1:-1, :] = 0.25 * rec_q[:, :-2, :] + 0.5 * rec_q[:, 1:-1, :] + 0.25 * rec_q[:, 2:, :]
-        rec_q = np.where(q_valid[:, :, None], q_rgb.astype(np.float32), tmp)
-    else:
-        rec_q = np.where(q_valid[:, :, None], q_rgb.astype(np.float32), rec_q)
+    # 2-pass separable [0.25, 0.5, 0.25] horizontal + vertical smooth inside masked cells
+    rec_q = np.where(q_valid_eff[:, :, None], q_rgb_f, rec_q)
+    for _ in range(2):
+        if qw >= 3:
+            tmp = rec_q.copy()
+            tmp[:, 1:-1, :] = (
+                0.25 * rec_q[:, :-2, :] + 0.5 * rec_q[:, 1:-1, :] + 0.25 * rec_q[:, 2:, :]
+            )
+            rec_q = np.where(q_valid_eff[:, :, None], q_rgb_f, tmp)
+        if qh >= 3:
+            tmp = rec_q.copy()
+            tmp[1:-1, :, :] = (
+                0.25 * rec_q[:-2, :, :] + 0.5 * rec_q[1:-1, :, :] + 0.25 * rec_q[2:, :, :]
+            )
+            rec_q = np.where(q_valid_eff[:, :, None], q_rgb_f, tmp)
 
     q_u8 = np.clip(rec_q + 0.5, 0, 255).astype(np.uint8)
     r_full = np.ascontiguousarray(Image.fromarray(q_u8).resize((w * 2, h * 2), _PIL_BILINEAR))
@@ -422,6 +443,62 @@ def composite_verified_sub_inplace(
     return True
 
 
+def has_subtitle_border_motion(
+    f0: np.ndarray,
+    f1: np.ndarray,
+    core0: np.ndarray,
+    core1: np.ndarray,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    out_h: int,
+) -> bool:
+    """Detect real spatial background motion on the border ring around a static subtitle.
+
+    Compensates both uniform per-channel multiplicative gain (gamma/dim/colored glow fades)
+    and uniform per-channel additive shift (fade-from-black/white flashes) so static or
+    brightness-fading scenes bypass destructive background inpainting.
+    """
+    core_u = core0 | core1
+    ry = np.flatnonzero(core_u.any(axis=1))
+    cx = np.flatnonzero(core_u.any(axis=0))
+    if ry.size == 0 or cx.size == 0:
+        return False
+
+    r_inp = 5 if out_h >= 900 else 4
+    pad = r_inp + 5
+    by0 = max(0, int(ry[0]) - pad)
+    by1 = min(core_u.shape[0], int(ry[-1]) + pad + 1)
+    bx0 = max(0, int(cx[0]) - pad)
+    bx1 = min(core_u.shape[1], int(cx[-1]) + pad + 1)
+
+    sub_c = core_u[by0:by1, bx0:bx1]
+    m_inp = _erode_box(_dilate_box(_dilate_box(sub_c, r_inp), 2), 2)
+    border = _dilate_box(m_inp, 3) & (~m_inp)
+    if not border.any():
+        return False
+
+    fy0, fy1 = y0 + by0 * 2, y0 + by1 * 2
+    fx0, fx1 = x0 + bx0 * 2, x0 + bx1 * 2
+    p0 = f0[0, fy0:fy1:2, fx0:fx1:2, :][border].astype(np.float32)
+    p1 = f1[0, fy0:fy1:2, fx0:fx1:2, :][border].astype(np.float32)
+
+    # Model 1: uniform per-channel multiplicative gain
+    m0 = p0.mean(axis=0)
+    m1 = p1.mean(axis=0)
+    gain = np.clip((m1 + 1.0) / (m0 + 1.0), 0.25, 4.0)
+    d_gain = np.abs(np.clip(p0 * gain, 0.0, 255.0) - p1).mean(axis=1)
+    moving_gain = (float(d_gain.mean()) > 7.5) or (float((d_gain > 15.0).mean()) > 0.095)
+    if not moving_gain:
+        return False
+
+    # Model 2: uniform per-channel additive shift
+    delta = p1 - p0
+    d_shift = np.abs(delta - delta.mean(axis=0)).mean(axis=1)
+    return (float(d_shift.mean()) > 7.5) or (float((d_shift > 15.0).mean()) > 0.095)
+
+
 class SubtitleTracker:
     """Pairwise temporal subtitle verifier with per-frame LRU detection & inpainting caches."""
 
@@ -439,6 +516,7 @@ class SubtitleTracker:
         self._last_verified_fid = -1
         self._last_pair_key: Tuple[int, int] = (-1, -1)
         self._last_pair_res: Tuple[bool, bool] = (False, False)
+        self.last_pair_static_skip = False
 
     def get_raw_sub(self, fid: int, frame: np.ndarray) -> RawSubResult:
         cached = self._raw_cache.get(fid)
@@ -476,14 +554,21 @@ class SubtitleTracker:
 
         core0, _, _ = self.get_raw_sub(fid0, f0)
         core1, _, _ = self.get_raw_sub(fid1, f1)
+        static_skip = False
 
         if core0 is not None and core1 is not None:
             inter = int((core0 & core1).sum())
             union = int((core0 | core1).sum())
             min_c = min(int(core0.sum()), int(core1.sum()))
             if (inter / max(1, union)) >= 0.45 or (inter / max(1, min_c)) >= 0.60:
-                use0, use1 = True, True
                 self._last_verified_fid = fid1
+                if has_subtitle_border_motion(
+                    f0, f1, core0, core1, self.y0, self.y1, self.x0, self.x1, self.out_h
+                ):
+                    use0, use1 = True, True
+                else:
+                    use0, use1 = False, False
+                    static_skip = True
             else:
                 use0 = fid0 == self._last_verified_fid
                 use1 = self.passes_strict_sub(fid1, f1)
@@ -502,6 +587,7 @@ class SubtitleTracker:
 
         self._last_pair_key = pair_key
         self._last_pair_res = (use0, use1)
+        self.last_pair_static_skip = static_skip
         return use0, use1
 
     def get_prepared_sub(self, fid: int, frame: np.ndarray, use_sub: bool) -> PreparedSubResult:
