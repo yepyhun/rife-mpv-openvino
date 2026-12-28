@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import fractions
 import json
+import math
 import os
 import queue
 import shutil
@@ -15,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -34,8 +35,11 @@ from .config import (
     MIN_TMP_FREE_BYTES,
     MODEL_PATH,
     MPV_BIN,
+    TILE_EXTREME_BLEND_THRESH,
+    TILE_EXTREME_WARP_BLEND_GATE,
     TILE_EXTREME_WARP_THRESH,
     TILE_HEAVY_BLEND_THRESH,
+    TILE_HEAVY_WARP_BLEND_GATE,
     TILE_HEAVY_WARP_THRESH,
     VAAPI_DEV,
 )
@@ -65,6 +69,92 @@ from .subtitle import (
     composite_verified_sub_inplace,
     compute_subtitle_roi,
 )
+
+
+class SpeedEstimator:
+    """Steady-state render speed estimator immune to startup JIT stalls and held title cards.
+
+    Tracks post-warmup (wall_t, rendered_vid_sec) samples over a 30s long window and a 6s
+    recent window, takes conservative min(long, short) smoothed via EMA, and resets the
+    measurement anchor if an initial held/static title card finishes and real RIFE frames begin.
+    """
+
+    def __init__(
+        self,
+        t_loop_start: float,
+        dst_fps: float,
+        warmup_wall: float = 1.0,
+        long_window: float = 30.0,
+        short_window: float = 6.0,
+        ema_alpha: float = 0.30,
+    ) -> None:
+        self.t_loop_start = t_loop_start
+        self.dst_fps = max(1.0, float(dst_fps))
+        self.warmup_wall = warmup_wall
+        self.long_window = long_window
+        self.short_window = short_window
+        self.ema_alpha = ema_alpha
+        self._samples: Deque[Tuple[float, float]] = deque()
+        self._ema: Optional[float] = None
+        self._seen_rife = False
+        self._rife_start_wall: Optional[float] = None
+
+    def update(self, now: float, vid_sec: float, rife_frames: int) -> Tuple[float, bool]:
+        """Record a sample and return (steady_speed, speed_ready)."""
+        wall_elapsed = max(0.01, now - self.t_loop_start)
+
+        if rife_frames > 0 and not self._seen_rife:
+            self._seen_rife = True
+            self._rife_start_wall = now
+            if vid_sec > 2.0 and len(self._samples) > 0:
+                self._samples.clear()
+                self._ema = None
+
+        if vid_sec > 0.0 and wall_elapsed >= self.warmup_wall:
+            self._samples.append((now, vid_sec))
+            cutoff = now - self.long_window
+            while len(self._samples) > 2 and self._samples[1][0] < cutoff:
+                self._samples.popleft()
+
+        speed = 0.0
+        if len(self._samples) >= 2 and (self._samples[-1][0] - self._samples[0][0]) >= 1.5:
+            t0, v0 = self._samples[0]
+            tn, vn = self._samples[-1]
+            long_speed = max(0.0, (vn - v0) / max(0.01, tn - t0))
+
+            short_speed = long_speed
+            target_t = tn - self.short_window
+            best = None
+            for ts, vs in self._samples:
+                if tn - ts >= 3.5:
+                    best = (ts, vs)
+                if ts >= target_t:
+                    break
+            if best is not None and (tn - best[0]) >= 3.5:
+                short_speed = max(0.0, (vn - best[1]) / (tn - best[0]))
+
+            raw_steady = min(long_speed, short_speed)
+            if self._ema is None:
+                self._ema = raw_steady
+            else:
+                self._ema = self.ema_alpha * raw_steady + (1.0 - self.ema_alpha) * self._ema
+            speed = self._ema
+        elif vid_sec > 0.0:
+            speed = vid_sec / wall_elapsed
+
+        has_real_rife = (
+            rife_frames >= int(self.dst_fps * 2.0)
+            and self._rife_start_wall is not None
+            and (now - self._rife_start_wall) >= 3.0
+        )
+        speed_ready = (
+            vid_sec >= 6.0
+            and wall_elapsed >= 4.0
+            and len(self._samples) >= 2
+            and (self._samples[-1][0] - self._samples[0][0]) >= 3.0
+            and (has_real_rife or wall_elapsed >= 12.0)
+        )
+        return round(speed, 2), speed_ready
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
@@ -100,8 +190,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
         ) or "Anime"
         target_int = int(args.target_fps)
         device = args.device
-        # Smart default buffer: 15s for <=30fps, 45s for 40fps (absorbs dense action sequences without stalling)
-        buf_secs = int(args.buffer_secs) if args.buffer_secs is not None else (15 if target_int <= 30 else 45)
+        explicit_buf = args.buffer_secs is not None
+        min_buf = 10 if target_int <= 30 else 20
+        buf_secs = max(1, int(args.buffer_secs)) if explicit_buf else (12 if target_int <= 30 else 25)
+        max_buf = max(min_buf, int(args.max_buffer))
+        max_wait = max(10, int(args.max_wait))
+        start_offset = float(args.start) if (args.start is not None and args.start >= 3.0) else 0.0
         nid = 0
 
         if is_http_url(args.source):
@@ -123,6 +217,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
         meta = probe_media(src_path, args.referrer, args.user_agent)
         src_w, src_h, src_fps, has_aux = meta["width"], meta["height"], meta["fps"], meta["has_aux"]
+        dur = meta.get("duration")
+        remaining_sec = max(0.0, float(dur) - start_offset) if (dur is not None and dur > 0) else 0.0
+        if remaining_sec > 0.0 and not explicit_buf:
+            buf_secs = min(buf_secs, max(1, int(math.ceil(remaining_sec))))
 
         # Auto-bypass if already high-FPS or > 4K
         if float(src_fps) >= max(38.0, float(target_int) - 1.0) or src_h > 2160 or src_w < 128 or src_h < 128:
@@ -220,6 +318,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "res": f"{out_w}×{out_h}",
                 "fps_label": f"{target_int}fps",
                 "speed": 0.0,
+                "speed_ready": False,
+                "rendered_sec": 0.0,
+                "remaining_sec": round(remaining_sec, 1),
+                "explicit_buf": explicit_buf,
+                "min_buf": min_buf,
+                "max_buf": max_buf,
+                "max_wait": max_wait,
                 "hybrid": heavy_req is not None,
                 "heavy_frames": 0,
                 "sub_guards": 0,
@@ -233,7 +338,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "user_agent": args.user_agent,
                 "title": args.title,
                 "target_fps": target_int,
-                "start_offset": float(args.start) if (args.start is not None and args.start >= 3.0) else 0.0,
+                "start_offset": start_offset,
             },
         )
 
@@ -371,6 +476,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     f"--script={HUD_SCRIPT}",
                     f"--script-opts-append=rife_hud-status_file={status_file}",
                     f"--script-opts-append=rife_hud-target_buf={buf_secs}",
+                    f"--script-opts-append=rife_hud-min_buf={min_buf}",
+                    f"--script-opts-append=rife_hud-max_buf={max_buf}",
+                    f"--script-opts-append=rife_hud-max_wait={max_wait}",
+                    f"--script-opts-append=rife_hud-explicit_buf={'yes' if explicit_buf else 'no'}",
                 ])
             mpv_argv.extend([
                 "--script-opts-append=shader_menu-quiet=yes",
@@ -571,17 +680,22 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     ) = item
                     src_f = f0 if frac < 0.5 else f1
 
-                    max_blend = float(err_tiles[0, 0, :sub_row_start, :].max())
-                    max_warp = float(err_tiles[0, 1, :sub_row_start, :].max())
+                    b_tiles = err_tiles[0, 0]
+                    w_tiles = err_tiles[0, 1]
+                    max_blend = float(b_tiles.max())
+                    is_extreme = (max_blend > TILE_EXTREME_BLEND_THRESH) or bool(
+                        ((w_tiles > TILE_EXTREME_WARP_THRESH) & (b_tiles > TILE_EXTREME_WARP_BLEND_GATE)).any()
+                    )
 
-                    if max_warp > TILE_EXTREME_WARP_THRESH:
+                    if is_extreme:
                         final_buf: Any = memoryview(src_f).cast("B")
                         with stats_lock:
                             stats["extreme_bypasses"] += 1
                     else:
-                        if heavy_req is not None and (
-                            max_blend > TILE_HEAVY_BLEND_THRESH or max_warp > TILE_HEAVY_WARP_THRESH
-                        ):
+                        is_heavy = (max_blend > TILE_HEAVY_BLEND_THRESH) or bool(
+                            ((w_tiles > TILE_HEAVY_WARP_THRESH) & (b_tiles > TILE_HEAVY_WARP_BLEND_GATE)).any()
+                        )
+                        if heavy_req is not None and is_heavy:
                             ts_h = np.array([[[[frac]]]], dtype=np.float32)
                             heavy_req.infer([f0_clean, f1_clean, ts_h, m0_gpu, m1_gpu])
                             out_u8 = np.array(heavy_req.get_output_tensor(0).data, copy=True)
@@ -782,6 +896,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         t_loop_start = time.monotonic()
         last_status_t = t_loop_start
         dst_fps_float = float(dst_fps)
+        speed_est = SpeedEstimator(t_loop_start, dst_fps_float)
 
         while check_alive():
             span = next_span()
@@ -822,18 +937,25 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
                 now = time.monotonic()
                 if now - last_status_t >= 0.5:
-                    elapsed = max(0.01, now - t_loop_start)
                     vid_sec = out_m / dst_fps_float
                     with stats_lock:
                         hf = stats["heavy_frames"]
                         sg = stats["sub_guards"]
+                        rf = stats["rife_frames"]
+                    steady_speed, speed_ready = speed_est.update(now, vid_sec, rf)
                     write_status_file(
                         status_file,
                         {
                             "res": f"{out_w}×{out_h}",
                             "fps_label": f"{target_int}fps",
-                            "speed": round(vid_sec / elapsed, 2),
+                            "speed": steady_speed,
+                            "speed_ready": speed_ready,
                             "rendered_sec": round(vid_sec, 1),
+                            "remaining_sec": round(remaining_sec, 1),
+                            "explicit_buf": explicit_buf,
+                            "min_buf": min_buf,
+                            "max_buf": max_buf,
+                            "max_wait": max_wait,
                             "hybrid": heavy_req is not None,
                             "heavy_frames": hf,
                             "sub_guards": sg,

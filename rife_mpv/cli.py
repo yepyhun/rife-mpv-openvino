@@ -15,7 +15,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--title", default=None, help="Override media title displayed in mpv")
     p.add_argument("--start", type=float, default=None, help="Start playback at timestamp (seconds)")
     p.add_argument("--target-fps", type=int, default=40, help="Target interpolated frame rate (default: 40)")
-    p.add_argument("--buffer-secs", type=int, default=None, help="Initial mpv pre-buffer in seconds")
+    p.add_argument(
+        "--buffer-secs",
+        type=int,
+        default=None,
+        help="Fixed initial mpv pre-buffer in seconds (disables adaptive sizing)",
+    )
+    p.add_argument(
+        "--max-buffer",
+        type=int,
+        default=240,
+        help="Maximum adaptive pre-buffer in video seconds (default: 240)",
+    )
+    p.add_argument(
+        "--max-wait",
+        type=int,
+        default=240,
+        help="Maximum adaptive pre-buffer wall-clock wait in seconds (default: 240)",
+    )
     p.add_argument("--device", default="GPU", help="OpenVINO device (default: GPU; e.g. GPU, GPU.0, CPU)")
     p.add_argument("--replace-pid", type=int, default=0, help="Close previous mpv PID once RIFE window opens")
     p.add_argument("--handoff-file", default=None, help="Atomic JSON handoff status path for caller mpv")

@@ -44,10 +44,10 @@ Real-time RIFE v4.25 anime frame interpolation for `mpv` on Intel Arc / OpenVINO
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
   │ OpenVINO GPU FP16 Hybrid Engine (Intel Arc Xe2)                     │
-  │   ├─ Tier 1: Split & cached /encode (LRU) + flow/warp + err_tiles   │
-  │   └─ Post-check thread (4 KB 64x64 err_tiles readback):             │
-  │        • max_warp  > 0.30  ──► bypass with crisp original frame     │
-  │        • max_blend > 0.085 or max_warp > 0.21 ──► Tier 2 heavy GPU  │
+  │   ├─ Tier 1: Split & cached /encode (LRU) + 0.5x flow + err_tiles   │
+  │   └─ Post-check thread (Weber-normalized 64x64 err_tiles, all rows):│
+  │        • blend > 0.19 or (warp > 0.58 & blend > 0.05) ──► original  │
+  │        • blend > 0.135 or (warp > 0.42 & blend > 0.04) ──► heavy GPU│
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
@@ -57,18 +57,23 @@ Real-time RIFE v4.25 anime frame interpolation for `mpv` on Intel Arc / OpenVINO
   └─────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1. Single-Connection Streaming, VAAPI I/O, and Zero SSD Wear
-Direct HTTP MP4/WebM URLs are streamed over a single FFmpeg VAAPI process that splits decoded RGB video frames and lossless copied audio/subtitle packets to separate pipes. An in-memory Python relay feeds audio and soft subtitles into the `hevc_vaapi` muxer without opening a second HTTP connection or blocking video flow. `mpv` buffers the resulting Matroska stream exclusively in `/tmp` (tmpfs) with a default `45 s` initial buffer at `40 fps` (`15 s` at `30 fps`), absorbing dense opening sequences with zero SSD writes and full cleanup on exit.
+### 1. Single-Connection Streaming, VAAPI I/O, Adaptive Pre-Buffer, and Zero SSD Wear
+Direct HTTP MP4/WebM URLs are streamed over a single FFmpeg VAAPI process that splits decoded RGB video frames and lossless copied audio/subtitle packets to separate pipes. An in-memory Python relay feeds audio and soft subtitles into the `hevc_vaapi` muxer without opening a second HTTP connection or blocking video flow. `mpv` buffers the resulting Matroska stream exclusively in `/tmp` (tmpfs) with zero SSD writes and full cleanup on exit.
 
-### 2. Split and Cached `/encode` for `rife_v4.25_lite`
-In anime animated on-2s or on-3s, each unique 24p drawing is referenced across multiple consecutive interpolated timestamps (`t = 0.3, 0.6, 0.9`, etc.) and again as `img0` on the next span. At model-build time, `rife-anime-play` splits `rife_v4.25_lite.onnx` at `/encode/cnn3/ConvTranspose` into two OpenVINO graphs:
+During initial buffering, a steady-state speed estimator feeds live render speed to `rife-hud.lua`, which dynamically adjusts `cache-pause-wait`:
+- **Fast AC / >1.05× real-time:** settles to `min_buf` (`20 s` at 40 fps, `10 s` at 30 fps) for fast startup.
+- **Slower battery / thermal-throttled (<1.05×):** scales target buffer to `ceil(remaining_sec * (1 - speed) + 15)`, capped by both `--max-buffer` (default `240 s` video) and `--max-wait` (default `240 s` wall-clock), displaying live `ETA` on OSD.
+- **Override at any time:** press `Space` during pre-buffer to start playback immediately (normal `Space` pause/resume is restored automatically), or pass `--buffer-secs N` for a fixed buffer.
+
+### 2. Split & Cached `/encode` and Exact 0.5× Flow Scaling
+In anime animated on-2s or on-3s, each unique 24p drawing is referenced across multiple consecutive interpolated timestamps (`t = 0.3, 0.6, 0.9`, etc.) and again as `img0` on the next span. Optical flow runs at exact `0.5×` aspect-preserving resolution (`960×540` for 1080p, `640×360` for 720p — ~2.9× faster at 720p while warping native full-resolution frames). At model-build time, `rife-anime-play` splits `rife_v4.25_lite.onnx` at `/encode/cnn3/ConvTranspose` into two OpenVINO graphs:
 - **Encoder graph (`LATENCY`, FP16):** computes padded low-res image + 4-channel feature map once per unique frame and stores them in an 8-entry LRU cache.
 - **Flow + Warp + Telemetry graph (`THROUGHPUT`, FP16, 4-stream `AsyncInferQueue`):** consumes the cached FP16 feature maps directly, eliminating redundant `/encode` passes across multi-frame spans.
 
-### 3. Fused GPU 64×64 `err_tiles` Telemetry and 2-Tier Heavy Routing
-Rather than downloading full-resolution warp buffers to CPU for quality checks, the Tier-1 OpenVINO graph appends a two-channel pixel error map (`blend_err`, `warp_err`) and two `8×8` average-pooling stages directly on GPU. This shrinks telemetry readback at 1080p to a `[1, 2, 17, 30]` FP32 tensor (**4 KB per frame**). A dedicated post-check thread inspects non-subtitle tiles (`y < 82%`) without stalling the `AsyncInferQueue`:
-- `max_warp > 0.30`: extreme local disocclusion/smear — bypasses interpolation and emits the nearest original source frame.
-- `max_blend > 0.085` or `max_warp > 0.21`: moderate occlusion (e.g., fast hands or hair) — re-renders that frame on GPU with Tier-2 `rife_v4.25_heavy.onnx`.
+### 3. Per-Pixel Weber-Normalized, All-Row Subtitle-Clean GPU 64×64 `err_tiles` Routing
+Rather than downloading full-resolution warp buffers to CPU for quality checks, the Tier-1 OpenVINO graph computes FP16-safe per-pixel Weber-normalized warp error directly on GPU (`raw_diff * (1 - wm0) * (1 - wm1) / max(0.25, mean_c(max(w0, w1)))`), excluding both disocclusion seams and inpainted subtitle interiors, then pools `(blend_err, warp_err)` via two `8×8` average-pool stages into a 4 KB FP32 tile grid (`[1, 2, 17, 30]` at 1080p). A dedicated post-check thread evaluates **all tile rows** without stalling the `AsyncInferQueue`:
+- `max_blend > 0.19` or any tile with `(warp > 0.58 and blend > 0.05)`: extreme local disocclusion/smear (including dark scenes and lower-frame limbs behind subtitles) — bypasses interpolation and emits the nearest crisp original frame.
+- `max_blend > 0.135` or any tile with `(warp > 0.42 and blend > 0.04)`: moderate occlusion (e.g., fast hands or hair) — re-renders that frame on GPU with Tier-2 `rife_v4.25_heavy.onnx`.
 
 ### 4. Hardsub Protection and GPU Formula B Disocclusion Un-Ghosting
 1. **Stage A — Zero-False-Positive Detector:** Scans the lower ROI (`y = 70%..99%`) with a `0.03 ms` quarter-res early exit, filters out large bright surfaces (sky, clothing, snow) via morphological erosion, requires double-sided horizontal or vertical dark outline bracketing around thin white strokes, enforces horizontal text-run structure, and verifies pairwise temporal stability across `(f0, f1)` (`IoU >= 0.45` or overlap `>= 0.60`).
@@ -194,9 +199,14 @@ rife-anime-play --target-fps=40 --headless-out interpolated.mkv episode.mkv
 
 # Select a specific OpenVINO device (default: GPU)
 rife-anime-play --device=GPU.0 episode.mkv
+
+# Tune adaptive pre-buffer caps, or lock a fixed pre-buffer
+rife-anime-play --max-buffer=180 --max-wait=180 episode.mkv
+rife-anime-play --buffer-secs=20 episode.mkv
 ```
 
 ### Live `mpv` Hotkeys
+- `Space` (during initial pre-buffer) — Start playback immediately without waiting for the full adaptive target; automatically restores normal `Space` pause/resume once playback begins.
 - `k` — Open interactive OSD menu (switch shader presets or toggle OpenVINO RIFE mode).
 - `Shift+k` — Cycle GLSL shader presets (`CuNNy Fast`, `CAS Sharp`, `Anime4K Restore M`, `Shaders OFF`). Missing shader files are skipped safely.
 - `Alt+f` — Live handoff cycle **`40 fps → 30 fps → native 24p`** directly from the current playback timestamp (closes the previous window once the new pipeline opens).

@@ -8,8 +8,8 @@ import numpy as np
 
 
 def pick_flow_dims(out_h: int, out_w: int) -> Tuple[int, int]:
-    """Exact 0.5x aspect-preserving flow resolution for >720p (540x960 for 1080p)."""
-    if out_h <= 720:
+    """Exact 0.5x aspect-preserving flow resolution (540x960 for 1080p, 360x640 for 720p)."""
+    if out_h <= 480:
         return out_h, out_w
     fh = max(360, round(out_h * 0.5) & ~1)
     fw = max(640, round(out_w * 0.5) & ~1)
@@ -65,7 +65,7 @@ def _build_warp_and_err_outputs(
     flow_lo_2 = ops.reshape(flow_crop, ops.constant(np.array([2, 2, flow_h, flow_w], dtype=np.int64)), False)
     flow_lo_norm = ops.multiply(flow_lo_2, norm_scale)
 
-    occ_diff_up = None
+    clean_w_up = None
     if m0_u8 is not None and m1_u8 is not None:
         c_255 = ops.constant(np.array(1.0 / 255.0, dtype=np.float32))
         m_2_f = ops.multiply(ops.convert(ops.concat([m0_u8, m1_u8], axis=0), "f32"), c_255)
@@ -92,12 +92,15 @@ def _build_warp_and_err_outputs(
         #   mask_eff = mask_src + (1 - mask_src)*wm1*(1 - wm0) - mask_src*wm0*(1 - wm1)
         if flow_h == mh and flow_w == mw:
             one_m_mask = ops.subtract(one, mask_crop)
-            push_to_w0 = ops.multiply(ops.multiply(one_m_mask, wm1), ops.subtract(one, wm0))
-            push_to_w1 = ops.multiply(ops.multiply(mask_crop, wm0), ops.subtract(one, wm1))
+            one_m_wm0 = ops.subtract(one, wm0)
+            one_m_wm1 = ops.subtract(one, wm1)
+            push_to_w0 = ops.multiply(ops.multiply(one_m_mask, wm1), one_m_wm0)
+            push_to_w1 = ops.multiply(ops.multiply(mask_crop, wm0), one_m_wm1)
             mask_eff_lo = ops.subtract(ops.add(mask_crop, push_to_w0), push_to_w1)
             mask_up = _ov_resize_nchw(ops, mask_eff_lo, out_h, out_w, "linear", "align_corners")
-            occ_diff_lo = ops.abs(ops.subtract(wm0, wm1))
-            occ_diff_up = _ov_resize_nchw(ops, occ_diff_lo, out_h, out_w, "linear", "align_corners")
+            if with_err_tiles:
+                clean_w_lo = ops.multiply(one_m_wm0, one_m_wm1)
+                clean_w_up = _ov_resize_nchw(ops, clean_w_lo, out_h, out_w, "linear", "align_corners")
         else:
             mask_src = (
                 mask_crop
@@ -107,10 +110,13 @@ def _build_warp_and_err_outputs(
             wm0_up = _ov_resize_nchw(ops, wm0, out_h, out_w, "linear", "align_corners")
             wm1_up = _ov_resize_nchw(ops, wm1, out_h, out_w, "linear", "align_corners")
             one_m_mask = ops.subtract(one, mask_src)
-            push_to_w0 = ops.multiply(ops.multiply(one_m_mask, wm1_up), ops.subtract(one, wm0_up))
-            push_to_w1 = ops.multiply(ops.multiply(mask_src, wm0_up), ops.subtract(one, wm1_up))
+            one_m_wm0_up = ops.subtract(one, wm0_up)
+            one_m_wm1_up = ops.subtract(one, wm1_up)
+            push_to_w0 = ops.multiply(ops.multiply(one_m_mask, wm1_up), one_m_wm0_up)
+            push_to_w1 = ops.multiply(ops.multiply(mask_src, wm0_up), one_m_wm1_up)
             mask_up = ops.subtract(ops.add(mask_src, push_to_w0), push_to_w1)
-            occ_diff_up = ops.abs(ops.subtract(wm0_up, wm1_up))
+            if with_err_tiles:
+                clean_w_up = ops.multiply(one_m_wm0_up, one_m_wm1_up)
     else:
         mask_up = (
             mask_crop
@@ -147,14 +153,15 @@ def _build_warp_and_err_outputs(
     if not with_err_tiles:
         return [out_nhwc.output(0)]
 
-    # GPU per-64x64-tile error telemetry: ch0 = blend_err, ch1 = warp_err ([1, 2, tile_h, tile_w] f32)
-    warp_err = ops.reduce_mean(
-        ops.abs(ops.subtract(w0, w1)),
-        ops.constant(np.array([1], dtype=np.int64)),
-        keep_dims=True,
-    )
-    if occ_diff_up is not None:
-        warp_err = ops.multiply(warp_err, ops.subtract(one, occ_diff_up))
+    # GPU per-64x64-tile Weber-normalized error telemetry:
+    # ch0 = blend_err, ch1 = warp_err ([1, 2, tile_h, tile_w] f32)
+    ch_ax = ops.constant(np.array([1], dtype=np.int64))
+    raw_diff = ops.reduce_mean(ops.abs(ops.subtract(w0, w1)), ch_ax, keep_dims=True)
+    lmax = ops.reduce_mean(ops.maximum(w0, w1), ch_ax, keep_dims=True)
+    denom = ops.maximum(ops.constant(np.array(0.25, dtype=np.float32)), lmax)
+    if clean_w_up is not None:
+        raw_diff = ops.multiply(raw_diff, clean_w_up)
+    warp_err = ops.divide(raw_diff, denom)
     two = ops.constant(np.array(2.0, dtype=np.float32))
     blend_weight = ops.subtract(one, ops.abs(ops.subtract(ops.multiply(two, mask_up), one)))
     blend_err = ops.multiply(warp_err, blend_weight)
@@ -264,7 +271,7 @@ def build_native_rife_model(
     fused = ov.Model(
         outs,
         [img0_u8, img1_u8, ts_in, m0_u8, m1_u8],
-        f"{name_prefix}_sub2{tag}_{out_w}x{out_h}_f{flow_w}x{flow_h}",
+        f"{name_prefix}_sub3{tag}_{out_w}x{out_h}_f{flow_w}x{flow_h}",
     )
     fused.validate_nodes_and_infer_types()
     return core, fused
@@ -394,7 +401,7 @@ def build_split_lite_models(
     flow_warp_model = ov.Model(
         outs,
         [img0_u8, img1_u8, img0_lo_p, img1_lo_p, feat0_p, feat1_p, ts_in, m0_u8, m1_u8],
-        f"rife_v425_lite_fw_sub2_{ov_dtype}_err_{out_w}x{out_h}_f{flow_w}x{flow_h}",
+        f"rife_v425_lite_fw_sub3_{ov_dtype}_err_{out_w}x{out_h}_f{flow_w}x{flow_h}",
     )
     flow_warp_model.validate_nodes_and_infer_types()
     return core, encode_model, flow_warp_model
