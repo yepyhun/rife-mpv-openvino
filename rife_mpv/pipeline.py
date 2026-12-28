@@ -47,6 +47,7 @@ from .media import (
     fallback_to_standard_mpv,
     ffmpeg_http_input_flags,
     is_http_url,
+    mpv_window_args,
     notify,
     pair_metrics,
     probe_http_direct,
@@ -455,6 +456,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "--cscale=spline36",
                 "--dscale=hermite",
             ]
+            mpv_argv.extend(mpv_window_args(args))
             if os.path.isfile(CAS_SHADER):
                 mpv_argv.append(f"--glsl-shaders={CAS_SHADER}")
             mpv_argv.extend([
@@ -496,10 +498,20 @@ def run_pipeline(args: argparse.Namespace) -> int:
             enc_proc.stdout.close()
             write_handoff(args.handoff_file, "ready")
             if args.replace_pid and args.replace_pid > 1 and args.replace_pid != os.getpid():
-                try:
-                    os.kill(args.replace_pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                old_pid = int(args.replace_pid)
+                new_mpv = mpv_proc
+
+                def _close_replaced_mpv() -> None:
+                    # Wait briefly so the new mpv surface maps on top before closing the old window
+                    time.sleep(0.45)
+                    if new_mpv.poll() is not None:
+                        return
+                    try:
+                        os.kill(old_pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+                threading.Thread(target=_close_replaced_mpv, daemon=True).start()
 
         if has_aux:
             safe_close_fd(aud_enc_r)

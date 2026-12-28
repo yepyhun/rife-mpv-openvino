@@ -89,6 +89,23 @@ def write_handoff(path: Optional[str], state: str, reason: Optional[str] = None)
     write_status_file(path, {"state": state, "pid": os.getpid(), "reason": reason or ""})
 
 
+def mpv_window_args(args: argparse.Namespace) -> List[str]:
+    """Build mpv window-state flags so FPS switches preserve fullscreen/maximized/size."""
+    out: List[str] = []
+    if getattr(args, "fullscreen", False):
+        out.append("--fullscreen")
+    elif getattr(args, "window_maximized", False):
+        out.append("--window-maximized=yes")
+    elif getattr(args, "geometry", None):
+        geom = str(args.geometry).strip()
+        if geom and all(c in "0123456789x+-" for c in geom) and "x" in geom and not geom.startswith("-"):
+            out.append(f"--geometry={geom}")
+            out.append(f"--autofit={geom}")
+    if getattr(args, "ontop", False):
+        out.append("--ontop")
+    return out
+
+
 def fallback_to_standard_mpv(args: argparse.Namespace, reason: Optional[str] = None) -> int:
     if args.handoff_file:
         write_handoff(args.handoff_file, "error", reason or "AI RIFE launch failed")
@@ -109,6 +126,7 @@ def fallback_to_standard_mpv(args: argparse.Namespace, reason: Optional[str] = N
         argv.append(f"--force-media-title={args.title}")
     if args.start is not None and args.start >= 3.0:
         argv.append(f"--start={args.start:.3f}")
+    argv.extend(mpv_window_args(args))
     argv.extend(["--", args.source])
     os.execv(MPV_BIN, argv)
     return 0

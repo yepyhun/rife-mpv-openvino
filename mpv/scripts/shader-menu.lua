@@ -184,6 +184,38 @@ local function get_active_fps_mode()
     return "40"
 end
 
+local function append_window_state_args(args, is_mpv_direct)
+    local is_fs = mp.get_property_bool("fullscreen", false)
+    local is_max = mp.get_property_bool("window-maximized", false)
+    local is_ontop = mp.get_property_bool("ontop", false)
+
+    if is_fs then
+        table.insert(args, "--fullscreen")
+    elseif is_max then
+        table.insert(args, is_mpv_direct and "--window-maximized=yes" or "--window-maximized")
+    else
+        local ow = mp.get_property_number("osd-width", 0) or 0
+        local oh = mp.get_property_number("osd-height", 0) or 0
+        local hidpi = mp.get_property_number("display-hidpi-scale", 1.0) or 1.0
+        if hidpi <= 0 then
+            hidpi = 1.0
+        end
+        local lw = math.floor(ow / hidpi + 0.5)
+        local lh = math.floor(oh / hidpi + 0.5)
+        if lw >= 320 and lh >= 200 then
+            local geom = string.format("%dx%d", lw, lh)
+            table.insert(args, "--geometry=" .. geom)
+            if is_mpv_direct then
+                table.insert(args, "--autofit=" .. geom)
+            end
+        end
+    end
+
+    if is_ontop then
+        table.insert(args, "--ontop")
+    end
+end
+
 local function launch_rife(target_fps)
     if rife_launching then
         mp.osd_message("AI RIFE is already starting...", 2.0)
@@ -244,6 +276,7 @@ local function launch_rife(target_fps)
     if target_time >= 3.0 then
         table.insert(args, string.format("--start=%.3f", target_time))
     end
+    append_window_state_args(args, false)
     table.insert(args, "--")
     table.insert(args, source)
 
@@ -327,6 +360,7 @@ local function switch_back_to_24p()
     if target_time >= 3.0 then
         table.insert(args, string.format("--start=%.3f", target_time))
     end
+    append_window_state_args(args, true)
     table.insert(args, "--")
     table.insert(args, meta.source)
 
@@ -337,7 +371,7 @@ local function switch_back_to_24p()
         mp.osd_message("Failed to switch back to 24p", 3.0)
         return
     end
-    mp.add_timeout(0.3, function()
+    mp.add_timeout(0.5, function()
         mp.command("quit")
     end)
 end
