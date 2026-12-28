@@ -413,16 +413,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
         else:
             enc_argv.extend(["-map", "0:v:0"])
 
+        cspace = "bt709" if out_h >= 720 else "smpte170m"
         if use_vaapi:
             enc_argv.extend([
                 "-vaapi_device", VAAPI_DEV,
-                "-vf", "format=nv12,hwupload",
-                "-c:v", "hevc_vaapi", "-qp", "21", "-g", str(target_int * 2), "-bf", "0",
+                "-vf", f"scale=out_color_matrix={cspace},format=nv12,hwupload",
+                "-c:v", "hevc_vaapi", "-qp", "15", "-g", str(target_int * 2), "-bf", "0",
+                "-color_primaries", cspace, "-color_trc", cspace, "-colorspace", cspace,
             ])
         else:
             enc_argv.extend([
-                "-pix_fmt", "yuv420p",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-g", str(target_int * 2), "-bf", "0",
+                "-vf", f"scale=out_color_matrix={cspace},format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", str(target_int * 2), "-bf", "0",
+                "-color_primaries", cspace, "-color_trc", cspace, "-colorspace", cspace,
             ])
         if has_aux:
             enc_argv.extend(["-c:a", "copy", "-c:s", "copy", "-shortest"])

@@ -18,11 +18,16 @@ cscale=spline36
 dscale=hermite
 scale-antiring=0.7
 deband=yes
+deband-iterations=1
+deband-threshold=20
+deband-range=12
+deband-grain=12
 
 # Optional: uncomment if you have CAS-scaled.glsl installed in ~/.config/mpv/shaders/
 # glsl-shaders="~~/shaders/CAS-scaled.glsl"
 
-# Demuxer cache
+# Demuxer cache & resilient HTTP seeking (avoids CDN keep-alive stalls)
 cache=yes
 demuxer-max-bytes=150MiB
 demuxer-max-back-bytes=75MiB
+stream-lavf-o=multiple_requests=0,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=5

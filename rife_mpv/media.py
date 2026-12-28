@@ -60,6 +60,7 @@ def is_http_url(s: str) -> bool:
 
 def ffmpeg_http_input_flags(referrer: Optional[str], user_agent: Optional[str]) -> List[str]:
     flags = [
+        "-multiple_requests", "0",
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_on_network_error", "1",
