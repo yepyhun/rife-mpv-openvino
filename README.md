@@ -254,4 +254,4 @@ pyproject.toml                 PEP 621 package metadata & rife-anime-play entry 
 - **Inference & Playback Stack:** Intel OpenVINO, FFmpeg (VA-API), `mpv`
 - **Optional third-party `mpv` shaders referenced in presets:** `CAS-scaled.glsl` (AMD FidelityFX CAS port), `CuNNy` (funnyplanter), `Anime4K` (bloc97)
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE).
