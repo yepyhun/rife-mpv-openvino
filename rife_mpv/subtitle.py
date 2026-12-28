@@ -251,7 +251,7 @@ def detect_single_frame_sub_core(
 
     if not kept_bands:
         return None, None, []
-    dark_shadow = cmax < 115
+    dark_shadow = cmax < 85
     return out_core, dark_shadow, kept_bands
 
 
@@ -266,100 +266,112 @@ def prepare_clean_subtitle_frame(
     out_h: int,
     out_w: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Part B: Quarter-res strict vertical-linear Clean-Flow inpainting + GPU & composite masks."""
-    r_inp = 5 if out_h >= 900 else 4
-    r_comp_c = 3 if out_h >= 900 else 2
-    r_comp_d = 5 if out_h >= 900 else 4
+    """Part B: Tight half-res 4-directional IDW + Jacobi Clean-Flow inpainting + GPU & composite masks.
 
-    # M_inpaint: covers white core + dark outline + drop shadow + closed loops
-    m_inp = _erode_box(_dilate_box(_dilate_box(core_h, r_inp), 2), 2)
-    # M_comp: outline-hugging composite mask (restores crisp letters without pasting static background halo)
+    Inpaints ONLY inside the tight outline-hugging glyph mask `m_comp` so every real background
+    pixel outside the letters (between words, between lines, and on static halves of mixed-motion
+    shots) stays 100% untouched. The GPU Formula B disocclusion mask is dilated by 2 half-res px
+    so moving backgrounds avoid bilinear outline fringes while static pixels blend unchanged real video.
+    """
+    r_comp_c = 3 if out_h >= 900 else 2
+    r_comp_d = 4 if out_h >= 900 else 3
+
+    # M_comp: tight outline + drop-shadow glyph mask (inpainted AND restored verbatim at composite time)
     m_comp = _dilate_box(core_h, r_comp_c) | (_dilate_box(core_h, r_comp_d) & dark_shadow_h)
 
-    ry = np.flatnonzero(m_inp.any(axis=1))
-    cx = np.flatnonzero(m_inp.any(axis=0))
-    by0, by1 = max(0, int(ry[0]) - 8), min(m_inp.shape[0], int(ry[-1]) + 9)
-    bx0, bx1 = max(0, int(cx[0]) - 8), min(m_inp.shape[1], int(cx[-1]) + 9)
+    ry = np.flatnonzero(m_comp.any(axis=1))
+    cx = np.flatnonzero(m_comp.any(axis=0))
+    if ry.size == 0 or cx.size == 0:
+        return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), m_comp
 
-    sub_p = frame_u8[0, y0 + by0 * 2 : y0 + by1 * 2 : 2, x0 + bx0 * 2 : x0 + bx1 * 2 : 2, :]
-    sub_m = m_inp[by0:by1, bx0:bx1]
-    h, w, _ = sub_p.shape
-    ph, pw = h + (h & 1), w + (w & 1)
-    if ph != h or pw != w:
-        p = np.pad(sub_p, ((0, ph - h), (0, pw - w), (0, 0)), mode="edge")
-        m = np.pad(sub_m, ((0, ph - h), (0, pw - w)), mode="edge")
-    else:
-        p, m = sub_p, sub_m
+    by0, by1 = max(0, int(ry[0]) - 4), min(m_comp.shape[0], int(ry[-1]) + 5)
+    bx0, bx1 = max(0, int(cx[0]) - 4), min(m_comp.shape[1], int(cx[-1]) + 5)
 
-    qh, qw = ph >> 1, pw >> 1
-    # Strict all-4 valid quarter-res cells + 1px erosion to block dark drop-shadow rim bleed
-    q_valid = (~m[0::2, 0::2]) & (~m[1::2, 0::2]) & (~m[0::2, 1::2]) & (~m[1::2, 1::2])
-    p_f = p.astype(np.float32)
-    q_rgb_f = 0.25 * (
-        p_f[0::2, 0::2, :] + p_f[1::2, 0::2, :] + p_f[0::2, 1::2, :] + p_f[1::2, 1::2, :]
-    )
-
-    q_valid_eff = ~_dilate_box(~q_valid, 1)
-    if qh >= 1 and qw >= 1:
-        q_valid_eff[0, :] |= q_valid[0, :]
-        q_valid_eff[-1, :] |= q_valid[-1, :]
-        q_valid_eff[:, 0] |= q_valid[:, 0]
-        q_valid_eff[:, -1] |= q_valid[:, -1]
-    col_no_eroded = ~q_valid_eff.any(axis=0)
-    if col_no_eroded.any():
-        q_valid_eff[:, col_no_eroded] = q_valid[:, col_no_eroded]
-
-    rows = np.arange(qh, dtype=np.int32)[:, None]
-    idx_up = np.maximum.accumulate(np.where(q_valid_eff, rows, -1), axis=0)
-    idx_dn = np.minimum.accumulate(np.where(q_valid_eff, rows, qh)[::-1], axis=0)[::-1]
-    has_up, has_dn = idx_up >= 0, idx_dn < qh
-
-    flat = q_rgb_f.reshape(qh * qw, 3)
-    col_off = np.arange(qw, dtype=np.int32)[None, :]
-    c_up = flat[np.where(has_up, idx_up, 0) * qw + col_off]
-    c_dn = flat[np.where(has_dn, idx_dn, qh - 1) * qw + col_off]
-
-    d_up = (rows - idx_up).astype(np.float32)
-    d_dn = (idx_dn - rows).astype(np.float32)
-    both = has_up & has_dn
-    denom = np.maximum(d_up + d_dn, 1.0)
-    w_up = np.where(both, d_dn / denom, np.where(has_up, 1.0, 0.0))
-    w_dn = np.where(both, d_up / denom, np.where(has_dn, 1.0, 0.0))
-    rec_q = c_up * w_up[:, :, None] + c_dn * w_dn[:, :, None]
-
-    # Horizontal fallback if an entire column is masked
-    neither = ~(has_up | has_dn)
-    if neither.any():
-        col_ok = ~neither[0]
-        if col_ok.any():
-            c_idx = np.arange(qw, dtype=np.int32)
-            il = np.maximum.accumulate(np.where(col_ok, c_idx, -1))
-            ir = np.minimum.accumulate(np.where(col_ok, c_idx, qw)[::-1])[::-1]
-            use_c = np.where(il >= 0, il, np.where(ir < qw, ir, 0))
-            rec_q = np.where(neither[:, :, None], rec_q[:, use_c, :], rec_q)
-
-    # 2-pass separable [0.25, 0.5, 0.25] horizontal + vertical smooth inside masked cells
-    rec_q = np.where(q_valid_eff[:, :, None], q_rgb_f, rec_q)
-    for _ in range(2):
-        if qw >= 3:
-            tmp = rec_q.copy()
-            tmp[:, 1:-1, :] = (
-                0.25 * rec_q[:, :-2, :] + 0.5 * rec_q[:, 1:-1, :] + 0.25 * rec_q[:, 2:, :]
-            )
-            rec_q = np.where(q_valid_eff[:, :, None], q_rgb_f, tmp)
-        if qh >= 3:
-            tmp = rec_q.copy()
-            tmp[1:-1, :, :] = (
-                0.25 * rec_q[:-2, :, :] + 0.5 * rec_q[1:-1, :, :] + 0.25 * rec_q[2:, :, :]
-            )
-            rec_q = np.where(q_valid_eff[:, :, None], q_rgb_f, tmp)
-
-    q_u8 = np.clip(rec_q + 0.5, 0, 255).astype(np.uint8)
-    r_full = np.ascontiguousarray(Image.fromarray(q_u8).resize((w * 2, h * 2), _PIL_BILINEAR))
-
-    fc = frame_u8.copy()
     fy0, fy1 = y0 + by0 * 2, y0 + by1 * 2
     fx0, fx1 = x0 + bx0 * 2, x0 + bx1 * 2
+    h, w = by1 - by0, bx1 - bx0
+
+    # 2x2 box-averaged half-res patch (eliminates single-pixel aliasing & drop-shadow hits)
+    fp = frame_u8[0, fy0:fy1, fx0:fx1, :]
+    p_u16 = (
+        fp[0::2, 0::2, :].astype(np.uint16)
+        + fp[1::2, 0::2, :]
+        + fp[0::2, 1::2, :]
+        + fp[1::2, 1::2, :]
+        + 2
+    ) >> 2
+    p_f = p_u16.astype(np.float32)
+
+    sub_m = m_comp[by0:by1, bx0:bx1]
+    valid = ~sub_m
+    # Erode anchor by 1 half-res px so anti-aliased outline edge pixels don't seed into the fill
+    valid_eff = ~_dilate_box(sub_m, 1)
+    if h >= 1 and w >= 1:
+        valid_eff[0, :] |= valid[0, :]
+        valid_eff[-1, :] |= valid[-1, :]
+        valid_eff[:, 0] |= valid[:, 0]
+        valid_eff[:, -1] |= valid[:, -1]
+    if not valid_eff.any():
+        valid_eff = valid
+
+    # 4-directional inverse-square-distance weighted fill (preserves horizontal, vertical & diagonal edges)
+    rows = np.arange(h, dtype=np.int32)[:, None]
+    cols = np.arange(w, dtype=np.int32)[None, :]
+    flat = p_f.reshape(h * w, 3)
+
+    idx_u = np.maximum.accumulate(np.where(valid_eff, rows, -1), axis=0)
+    idx_d = np.minimum.accumulate(np.where(valid_eff, rows, h)[::-1], axis=0)[::-1]
+    idx_l = np.maximum.accumulate(np.where(valid_eff, cols, -1), axis=1)
+    idx_r = np.minimum.accumulate(np.where(valid_eff, cols, w)[:, ::-1], axis=1)[:, ::-1]
+
+    hu, hd = idx_u >= 0, idx_d < h
+    hl, hr = idx_l >= 0, idx_r < w
+
+    cu = flat[np.where(hu, idx_u, 0) * w + cols]
+    cd = flat[np.where(hd, idx_d, h - 1) * w + cols]
+    cl = flat[rows * w + np.where(hl, idx_l, 0)]
+    cr = flat[rows * w + np.where(hr, idx_r, w - 1)]
+
+    du = np.maximum(rows - idx_u, 1).astype(np.float32)
+    dd = np.maximum(idx_d - rows, 1).astype(np.float32)
+    dl = np.maximum(cols - idx_l, 1).astype(np.float32)
+    dr = np.maximum(idx_r - cols, 1).astype(np.float32)
+
+    wu = np.where(hu, 1.0 / (du * du), 0.0)
+    wd = np.where(hd, 1.0 / (dd * dd), 0.0)
+    wl = np.where(hl, 1.0 / (dl * dl), 0.0)
+    wr = np.where(hr, 1.0 / (dr * dr), 0.0)
+    wsum = wu + wd + wl + wr
+    ok = wsum > 0.0
+    inv_w = np.where(ok, 1.0 / np.where(ok, wsum, 1.0), 0.0)
+
+    rec = (
+        cu * (wu * inv_w)[:, :, None]
+        + cd * (wd * inv_w)[:, :, None]
+        + cl * (wl * inv_w)[:, :, None]
+        + cr * (wr * inv_w)[:, :, None]
+    )
+    fill_2d = ~valid_eff
+    rec = np.where((fill_2d & ok)[:, :, None], rec, p_f)
+
+    # 4-pass Jacobi harmonic diffusion strictly inside masked pixels
+    if h >= 3 and w >= 3:
+        fy_i, fx_i = np.nonzero(fill_2d[1:-1, 1:-1])
+        if fy_i.size:
+            fy_i = fy_i + 1
+            fx_i = fx_i + 1
+            for _ in range(4):
+                rec[fy_i, fx_i, :] = 0.25 * (
+                    rec[fy_i - 1, fx_i, :]
+                    + rec[fy_i + 1, fx_i, :]
+                    + rec[fy_i, fx_i - 1, :]
+                    + rec[fy_i, fx_i + 1, :]
+                )
+
+    rec_u8 = np.clip(rec + 0.5, 0, 255).astype(np.uint8)
+    r_full = np.ascontiguousarray(Image.fromarray(rec_u8).resize((w * 2, h * 2), _PIL_BILINEAR))
+
+    fc = frame_u8.copy()
     if fc.flags.c_contiguous and (out_w & 1) == 0:
         half_w = out_w >> 1
         dst_6 = fc[0, fy0:fy1, :, :].reshape(h, 2, half_w, 6)[:, :, fx0 >> 1 : fx1 >> 1, :]
@@ -373,8 +385,9 @@ def prepare_clean_subtitle_frame(
         m_full = np.repeat(np.repeat(sub_m, 2, axis=0), 2, axis=1)
         np.copyto(fc[0, fy0:fy1, fx0:fx1, :], r_full, where=m_full[:, :, None])
 
+    m_gpu = _dilate_box(m_comp, 2)
     gpu_m = np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8)
-    gpu_m[0, 0, y0 >> 1 : y1 >> 1, x0 >> 1 : x1 >> 1] = m_inp.astype(np.uint8) * 255
+    gpu_m[0, 0, y0 >> 1 : y1 >> 1, x0 >> 1 : x1 >> 1] = m_gpu.astype(np.uint8) * 255
     return fc, gpu_m, m_comp
 
 
