@@ -1,0 +1,7 @@
+# OpenVINO AI RIFE & OSD Shader Menu keybindings
+# Copy these lines into ~/.config/mpv/input.conf
+# Note: mpv normalizes script filename 'shader-menu.lua' to script client name 'shader_menu'
+
+k script-binding shader_menu/open
+Shift+k script-binding shader_menu/cycle
+Alt+f script-binding shader_menu/rife_toggle

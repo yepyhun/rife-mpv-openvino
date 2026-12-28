@@ -1,0 +1,896 @@
+"""End-to-end VAAPI decode -> OpenVINO RIFE Hybrid GPU pipeline -> hevc_vaapi / mpv orchestrator."""
+
+from __future__ import annotations
+
+import argparse
+from collections import OrderedDict
+import fractions
+import json
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+import numpy as np
+
+from .config import (
+    CACHE_DIR,
+    CAS_SHADER,
+    CUT_HOT25_THRESH,
+    CUT_MEAN_THRESH,
+    DUP_HOT_THRESH,
+    DUP_MEAN_THRESH,
+    ENCODE_CACHE_MAX,
+    FFMPEG_BIN,
+    HEAVY_MODEL_PATH,
+    HUD_SCRIPT,
+    MIN_TMP_FREE_BYTES,
+    MODEL_PATH,
+    MPV_BIN,
+    TILE_EXTREME_WARP_THRESH,
+    TILE_HEAVY_BLEND_THRESH,
+    TILE_HEAVY_WARP_THRESH,
+    VAAPI_DEV,
+)
+from .media import (
+    fallback_to_standard_mpv,
+    ffmpeg_http_input_flags,
+    is_http_url,
+    notify,
+    pair_metrics,
+    probe_http_direct,
+    probe_media,
+    resolve_ytdlp_to_ram,
+    safe_close_fd,
+    terminate_proc,
+    tmp_free_bytes,
+    write_handoff,
+    write_status_file,
+)
+from .models import (
+    build_native_rife_model,
+    build_ov_compile_props,
+    build_split_lite_models,
+    pick_flow_dims,
+)
+from .subtitle import (
+    SubtitleTracker,
+    composite_verified_sub_inplace,
+    compute_subtitle_roi,
+)
+
+
+def run_pipeline(args: argparse.Namespace) -> int:
+    write_handoff(args.handoff_file, "starting")
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    if tmp_free_bytes() < MIN_TMP_FREE_BYTES:
+        return fallback_to_standard_mpv(args, "Low free /tmp memory — falling back to native 24p")
+
+    if not os.path.isfile(MODEL_PATH):
+        msg = f"RIFE model not found at {MODEL_PATH} (run scripts/download-models.sh)"
+        if args.headless_out or args.prewarm_only:
+            sys.stderr.write(msg + "\n")
+            return 1
+        return fallback_to_standard_mpv(args, msg)
+
+    workdir = tempfile.mkdtemp(prefix="rife-mpv-", dir="/tmp")
+    os.chmod(workdir, 0o700)
+    stop_event = threading.Event()
+    dec_proc: Optional[subprocess.Popen] = None
+    enc_proc: Optional[subprocess.Popen] = None
+    mpv_proc: Optional[subprocess.Popen] = None
+    open_fds: List[int] = []
+
+    def on_signal(_signum, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    try:
+        display_title = args.title or (
+            urlsplit(args.source).hostname if is_http_url(args.source) else os.path.basename(args.source)
+        ) or "Anime"
+        target_int = int(args.target_fps)
+        device = args.device
+        # Smart default buffer: 15s for <=30fps, 45s for 40fps (absorbs dense action sequences without stalling)
+        buf_secs = int(args.buffer_secs) if args.buffer_secs is not None else (15 if target_int <= 30 else 45)
+        nid = 0
+
+        if is_http_url(args.source):
+            if probe_http_direct(args.source, args.referrer, args.user_agent):
+                # Instant direct HTTP streaming over ONE connection (zero download wait)
+                src_path = args.source
+            else:
+                src_path, nid = resolve_ytdlp_to_ram(
+                    args.source, workdir, args.referrer, args.user_agent,
+                    display_title, nid, bool(args.headless_out)
+                )
+                if not src_path:
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    return fallback_to_standard_mpv(args, "Unable to load stream — falling back to native 24p")
+        else:
+            src_path = args.source
+            if not os.path.isfile(src_path):
+                raise FileNotFoundError(f"Input file not found: {src_path}")
+
+        meta = probe_media(src_path, args.referrer, args.user_agent)
+        src_w, src_h, src_fps, has_aux = meta["width"], meta["height"], meta["fps"], meta["has_aux"]
+
+        # Auto-bypass if already high-FPS or > 4K
+        if float(src_fps) >= max(38.0, float(target_int) - 1.0) or src_h > 2160 or src_w < 128 or src_h < 128:
+            shutil.rmtree(workdir, ignore_errors=True)
+            return fallback_to_standard_mpv(args, f"Already {float(src_fps):.0f} fps — AI RIFE auto-bypassed")
+
+        out_w = src_w & ~1
+        out_h = src_h & ~1
+        flow_h, flow_w = pick_flow_dims(out_h, out_w)
+
+        if src_fps.denominator == 1001:
+            dst_fps = fractions.Fraction(target_int * 1000, 1001)
+        else:
+            dst_fps = fractions.Fraction(target_int, 1)
+        dst_fps_str = f"{dst_fps.numerator}/{dst_fps.denominator}"
+        src_fps_str = f"{src_fps.numerator}/{src_fps.denominator}"
+
+        if not args.headless_out and not args.prewarm_only:
+            nid = notify(
+                f"AI RIFE {target_int}fps — Starting",
+                f"{display_title}\nNative {out_w}×{out_h} → {target_int} fps (OpenVINO {device})",
+                nid,
+            )
+
+        t_pipeline_start = time.monotonic()
+        import openvino as ov
+
+        core = ov.Core()
+        core.set_property({"CACHE_DIR": CACHE_DIR})
+
+        use_split_encode = True
+        encode_req = None
+        feat_dtype = np.float16 if device.upper().startswith("GPU") else np.float32
+        try:
+            _, encode_model, lite_model = build_split_lite_models(
+                MODEL_PATH, out_h, out_w, flow_h, flow_w, core=core, feat_dtype=feat_dtype
+            )
+            encode_compiled = core.compile_model(
+                encode_model,
+                device,
+                build_ov_compile_props(device, "LATENCY"),
+            )
+            compiled = core.compile_model(
+                lite_model,
+                device,
+                build_ov_compile_props(device, "THROUGHPUT"),
+            )
+            encode_req = encode_compiled.create_infer_request()
+        except Exception as exc:
+            sys.stderr.write(f"Split /encode fallback to unsplit lite: {exc}\n")
+            use_split_encode = False
+            _, lite_model = build_native_rife_model(
+                MODEL_PATH, out_h, out_w, flow_h, flow_w, with_err_tiles=True, core=core, name_prefix="rife_v425_lite"
+            )
+            compiled = core.compile_model(
+                lite_model,
+                device,
+                build_ov_compile_props(device, "THROUGHPUT"),
+            )
+
+        heavy_req = None
+        if not args.no_heavy and os.path.isfile(HEAVY_MODEL_PATH):
+            try:
+                _, heavy_model = build_native_rife_model(
+                    HEAVY_MODEL_PATH,
+                    out_h,
+                    out_w,
+                    flow_h,
+                    flow_w,
+                    with_err_tiles=False,
+                    core=core,
+                    name_prefix="rife_v425_heavy",
+                )
+                heavy_compiled = core.compile_model(
+                    heavy_model,
+                    device,
+                    build_ov_compile_props(device, "LATENCY"),
+                )
+                heavy_req = heavy_compiled.create_infer_request()
+            except Exception as exc:
+                sys.stderr.write(f"Heavy fallback model disabled ({exc})\n")
+                heavy_req = None
+
+        t_compile_done = time.monotonic()
+        if args.prewarm_only:
+            return 0
+
+        status_file = os.path.join(workdir, "status.json")
+        source_meta_file = os.path.join(workdir, "source.json")
+        mpv_cache_dir = os.path.join(workdir, "mpv-cache")
+        os.makedirs(mpv_cache_dir, exist_ok=True)
+        write_status_file(
+            status_file,
+            {
+                "res": f"{out_w}×{out_h}",
+                "fps_label": f"{target_int}fps",
+                "speed": 0.0,
+                "hybrid": heavy_req is not None,
+                "heavy_frames": 0,
+                "sub_guards": 0,
+            },
+        )
+        write_status_file(
+            source_meta_file,
+            {
+                "source": args.source,
+                "referrer": args.referrer,
+                "user_agent": args.user_agent,
+                "title": args.title,
+                "target_fps": target_int,
+                "start_offset": float(args.start) if (args.start is not None and args.start >= 3.0) else 0.0,
+            },
+        )
+
+        # Single-connection decoder: outputs BOTH rawvideo (pipe:1) AND audio+subs (pipe:<aud_w>)
+        # Python memory queue relays audio+subs -> enc_proc with zero deadlock & zero dual-HTTP.
+        aud_dec_r = aud_dec_w = aud_enc_r = aud_enc_w = -1
+        dec_pass_fds: List[int] = []
+        enc_pass_fds: List[int] = []
+        if has_aux:
+            aud_dec_r, aud_dec_w = os.pipe()
+            aud_enc_r, aud_enc_w = os.pipe()
+            open_fds.extend([aud_dec_r, aud_dec_w, aud_enc_r, aud_enc_w])
+            dec_pass_fds.append(aud_dec_w)
+            enc_pass_fds.append(aud_enc_r)
+
+        use_vaapi = os.path.exists(VAAPI_DEV)
+        dec_argv = [FFMPEG_BIN, "-v", "error", "-nostdin"]
+        if use_vaapi:
+            dec_argv.extend(["-hwaccel", "vaapi", "-hwaccel_device", VAAPI_DEV])
+        if is_http_url(src_path):
+            dec_argv.extend(ffmpeg_http_input_flags(args.referrer, args.user_agent))
+
+        if args.start is not None and args.start >= 3.0:
+            if args.start > 10.0:
+                dec_argv.extend(["-ss", f"{args.start - 10.0:.3f}", "-i", src_path, "-ss", "10.000"])
+            else:
+                dec_argv.extend(["-i", src_path, "-ss", f"{args.start:.3f}"])
+        else:
+            dec_argv.extend(["-i", src_path])
+
+        dec_vf = f"scale={out_w}:{out_h}" if (out_w != src_w or out_h != src_h) else "null"
+        # Output 1: video frames -> stdout
+        dec_argv.extend([
+            "-map", "0:v:0",
+            "-fps_mode", "cfr", "-r", src_fps_str,
+            "-vf", dec_vf,
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ])
+        # Output 2: lossless audio + subtitles -> aud_dec_w (exact same seek point)
+        if has_aux:
+            if args.start is not None and args.start >= 3.0:
+                rem = 10.0 if args.start > 10.0 else args.start
+                dec_argv.extend(["-ss", f"{rem:.3f}"])
+            dec_argv.extend([
+                "-map", "0:a?", "-map", "0:s?",
+                "-c", "copy",
+                "-f", "matroska", f"pipe:{aud_dec_w}",
+            ])
+
+        dec_proc = subprocess.Popen(
+            dec_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=tuple(dec_pass_fds),
+        )
+        if has_aux:
+            safe_close_fd(aud_dec_w)
+            open_fds.remove(aud_dec_w)
+            aud_dec_w = -1
+
+        # Hardware hevc_vaapi encoder (or software fallback when VA-API device is absent) + audio/sub muxer
+        enc_argv = [
+            FFMPEG_BIN, "-y", "-v", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{out_w}x{out_h}", "-r", dst_fps_str, "-i", "pipe:0",
+        ]
+        if has_aux:
+            enc_argv.extend(["-f", "matroska", "-i", f"pipe:{aud_enc_r}"])
+            enc_argv.extend(["-map", "0:v:0", "-map", "1:a?", "-map", "1:s?"])
+        else:
+            enc_argv.extend(["-map", "0:v:0"])
+
+        if use_vaapi:
+            enc_argv.extend([
+                "-vaapi_device", VAAPI_DEV,
+                "-vf", "format=nv12,hwupload",
+                "-c:v", "hevc_vaapi", "-qp", "21", "-g", str(target_int * 2), "-bf", "0",
+            ])
+        else:
+            enc_argv.extend([
+                "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-g", str(target_int * 2), "-bf", "0",
+            ])
+        if has_aux:
+            enc_argv.extend(["-c:a", "copy", "-c:s", "copy", "-shortest"])
+        enc_argv.extend(["-f", "matroska"])
+
+        if args.headless_out:
+            enc_argv.append(args.headless_out)
+            enc_proc = subprocess.Popen(
+                enc_argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                pass_fds=tuple(enc_pass_fds),
+            )
+        else:
+            enc_argv.append("pipe:1")
+            enc_proc = subprocess.Popen(
+                enc_argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=tuple(enc_pass_fds),
+            )
+            mpv_argv = [
+                MPV_BIN,
+                "--force-window=immediate",
+                "--keep-open=yes",
+                f"--force-media-title=[RIFE {target_int}fps] {display_title}",
+                "--interpolation=no",
+                "--scale=spline36",
+                "--cscale=spline36",
+                "--dscale=hermite",
+            ]
+            if os.path.isfile(CAS_SHADER):
+                mpv_argv.append(f"--glsl-shaders={CAS_SHADER}")
+            mpv_argv.extend([
+                "--cache=yes",
+                "--cache-on-disk=yes",
+                f"--demuxer-cache-dir={mpv_cache_dir}",
+                "--demuxer-seekable-cache=yes",
+                "--demuxer-max-bytes=4GiB",
+                "--demuxer-max-back-bytes=4GiB",
+                "--cache-secs=1800",
+                "--demuxer-readahead-secs=1800",
+                "--cache-pause=yes",
+                "--cache-pause-initial=yes",
+                f"--cache-pause-wait={buf_secs}",
+                "--save-position-on-quit=no",
+            ])
+            if os.path.isfile(HUD_SCRIPT):
+                mpv_argv.extend([
+                    f"--script={HUD_SCRIPT}",
+                    f"--script-opts-append=rife_hud-status_file={status_file}",
+                    f"--script-opts-append=rife_hud-target_buf={buf_secs}",
+                ])
+            mpv_argv.extend([
+                "--script-opts-append=shader_menu-quiet=yes",
+                "--script-opts-append=shader_menu-default_idx=2",
+                f"--script-opts-append=shader_menu-rife_meta={source_meta_file}",
+                "-",
+            ])
+            mpv_proc = subprocess.Popen(
+                mpv_argv,
+                stdin=enc_proc.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            enc_proc.stdout.close()
+            write_handoff(args.handoff_file, "ready")
+            if args.replace_pid and args.replace_pid > 1 and args.replace_pid != os.getpid():
+                try:
+                    os.kill(args.replace_pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+        if has_aux:
+            safe_close_fd(aud_enc_r)
+            open_fds.remove(aud_enc_r)
+            aud_enc_r = -1
+
+            # Deadlock-proof in-memory audio+sub relay (unbounded queue; ~15 MB/episode max)
+            aud_q: "queue.Queue[Optional[bytes]]" = queue.Queue()
+
+            def aud_reader():
+                nonlocal aud_dec_r
+                try:
+                    while not stop_event.is_set():
+                        chunk = os.read(aud_dec_r, 65536)
+                        if not chunk:
+                            break
+                        aud_q.put(chunk)
+                except OSError:
+                    pass
+                finally:
+                    safe_close_fd(aud_dec_r)
+                    if aud_dec_r in open_fds:
+                        open_fds.remove(aud_dec_r)
+                    aud_dec_r = -1
+                    aud_q.put(None)
+
+            def aud_writer():
+                nonlocal aud_enc_w
+                try:
+                    while True:
+                        chunk = aud_q.get()
+                        if chunk is None:
+                            break
+                        if stop_event.is_set():
+                            continue
+                        mv = memoryview(chunk)
+                        while len(mv) > 0 and not stop_event.is_set():
+                            n = os.write(aud_enc_w, mv)
+                            mv = mv[n:]
+                except OSError:
+                    pass
+                finally:
+                    safe_close_fd(aud_enc_w)
+                    if aud_enc_w in open_fds:
+                        open_fds.remove(aud_enc_w)
+                    aud_enc_w = -1
+
+            threading.Thread(target=aud_reader, daemon=True).start()
+            threading.Thread(target=aud_writer, daemon=True).start()
+
+        # Thread 1: Background video decoder reader
+        frame_bytes = out_w * out_h * 3
+        dec_q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=12)
+
+        def decode_reader():
+            try:
+                stdout = dec_proc.stdout
+                while not stop_event.is_set():
+                    buf = bytearray(frame_bytes)
+                    mv = memoryview(buf)
+                    got = 0
+                    while got < frame_bytes:
+                        n = stdout.readinto(mv[got:])
+                        if not n:
+                            break
+                        got += n
+                    if got < frame_bytes:
+                        break
+                    arr = np.frombuffer(buf, dtype=np.uint8).reshape(1, out_h, out_w, 3)
+                    while not stop_event.is_set():
+                        try:
+                            dec_q.put(arr, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+            finally:
+                try:
+                    dec_q.put(None, timeout=1.0)
+                except Exception:
+                    pass
+
+        threading.Thread(target=decode_reader, daemon=True).start()
+
+        # Thread 2: Ordered encoder feeder (zero-copy memoryview write)
+        enc_q: "queue.Queue[Optional[Any]]" = queue.Queue(maxsize=12)
+
+        def encode_writer():
+            try:
+                stdin = enc_proc.stdin
+                while True:
+                    item = enc_q.get()
+                    if item is None:
+                        break
+                    if stop_event.is_set():
+                        continue
+                    try:
+                        stdin.write(item)
+                    except (BrokenPipeError, OSError):
+                        stop_event.set()
+            finally:
+                try:
+                    enc_proc.stdin.close()
+                except Exception:
+                    pass
+
+        enc_thread = threading.Thread(target=encode_writer, daemon=True)
+        enc_thread.start()
+
+        write_lock = threading.Lock()
+        write_cond = threading.Condition(write_lock)
+        pending: Dict[int, Any] = {}
+        next_write_seq = 0
+        seq_counter = 0
+        flushing = False
+
+        stats_lock = threading.Lock()
+        stats = {
+            "heavy_frames": 0,
+            "sub_guards": 0,
+            "extreme_bypasses": 0,
+            "cut_bypasses": 0,
+            "cut_spans": 0,
+            "rife_frames": 0,
+        }
+
+        def flush_ready_locked():
+            nonlocal next_write_seq, flushing
+            if flushing:
+                return
+            flushing = True
+            try:
+                while next_write_seq in pending:
+                    data = pending.pop(next_write_seq)
+                    next_write_seq += 1
+                    write_cond.notify_all()
+                    write_lock.release()
+                    try:
+                        while not stop_event.is_set():
+                            try:
+                                enc_q.put(data, timeout=0.2)
+                                break
+                            except queue.Full:
+                                if mpv_proc is not None and mpv_proc.poll() is not None:
+                                    stop_event.set()
+                                    break
+                    finally:
+                        write_lock.acquire()
+            finally:
+                flushing = False
+
+        # Thread 3: Post-check quality gate (Heavy fallback + verified crisp subtitle glyph restoration)
+        # Never runs heavy GPU infer inside OpenVINO's AsyncInferQueue C++ callback.
+        tile_h = (out_h + 63) // 64
+        sub_row_start, sub_y0, sub_y1, sub_x0, sub_x1 = compute_subtitle_roi(out_h, out_w, tile_h)
+        post_q: "queue.Queue[Optional[Tuple[Any, ...]]]" = queue.Queue()
+
+        def post_worker():
+            try:
+                while True:
+                    item = post_q.get()
+                    if item is None:
+                        break
+                    if stop_event.is_set():
+                        continue
+                    (
+                        seq,
+                        out_u8,
+                        err_tiles,
+                        f0,
+                        f1,
+                        frac,
+                        f0_clean,
+                        f1_clean,
+                        m0_gpu,
+                        m1_gpu,
+                        comp_m0,
+                        comp_m1,
+                    ) = item
+                    src_f = f0 if frac < 0.5 else f1
+
+                    max_blend = float(err_tiles[0, 0, :sub_row_start, :].max())
+                    max_warp = float(err_tiles[0, 1, :sub_row_start, :].max())
+
+                    if max_warp > TILE_EXTREME_WARP_THRESH:
+                        final_buf: Any = memoryview(src_f).cast("B")
+                        with stats_lock:
+                            stats["extreme_bypasses"] += 1
+                    else:
+                        if heavy_req is not None and (
+                            max_blend > TILE_HEAVY_BLEND_THRESH or max_warp > TILE_HEAVY_WARP_THRESH
+                        ):
+                            ts_h = np.array([[[[frac]]]], dtype=np.float32)
+                            heavy_req.infer([f0_clean, f1_clean, ts_h, m0_gpu, m1_gpu])
+                            out_u8 = np.array(heavy_req.get_output_tensor(0).data, copy=True)
+                            with stats_lock:
+                                stats["heavy_frames"] += 1
+
+                        comp_m = comp_m0 if frac < 0.5 else comp_m1
+                        if comp_m is not None:
+                            if composite_verified_sub_inplace(
+                                out_u8, src_f, comp_m, sub_y0, sub_y1, sub_x0, sub_x1
+                            ):
+                                with stats_lock:
+                                    stats["sub_guards"] += 1
+
+                        final_buf = memoryview(out_u8).cast("B")
+
+                    with write_lock:
+                        pending[seq] = final_buf
+                        flush_ready_locked()
+            except Exception as exc:
+                sys.stderr.write(f"post_worker error: {exc}\n")
+                stop_event.set()
+
+        post_thread = threading.Thread(target=post_worker, daemon=True)
+        post_thread.start()
+
+        aiq = ov.AsyncInferQueue(compiled, 4)
+
+        def on_infer_done(req, userdata):
+            if stop_event.is_set():
+                return
+            seq, f0, f1, frac, f0_clean, f1_clean, m0_gpu, m1_gpu, comp_m0, comp_m1 = userdata[:10]
+            out_u8 = np.array(req.get_output_tensor(0).data, copy=True)
+            err_tiles = np.array(req.get_output_tensor(1).data, copy=True)
+            post_q.put(
+                (seq, out_u8, err_tiles, f0, f1, frac, f0_clean, f1_clean, m0_gpu, m1_gpu, comp_m0, comp_m1)
+            )
+
+        aiq.set_callback(on_infer_done)
+
+        def check_alive() -> bool:
+            if stop_event.is_set():
+                return False
+            if mpv_proc is not None and mpv_proc.poll() is not None:
+                stop_event.set()
+                return False
+            if enc_proc.poll() is not None:
+                stop_event.set()
+                return False
+            return True
+
+        def wait_backpressure(cur_seq: int) -> bool:
+            with write_lock:
+                while cur_seq - next_write_seq >= 12:
+                    if not check_alive():
+                        return False
+                    write_cond.wait(timeout=0.1)
+            return check_alive()
+
+        sub_tracker = SubtitleTracker(out_h, out_w, sub_y0, sub_y1, sub_x0, sub_x1)
+        encode_cache: "OrderedDict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]]" = OrderedDict()
+
+        def get_encoded(fid: int, mask_sig: int, frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            key = (fid, mask_sig)
+            cached = encode_cache.get(key)
+            if cached is not None:
+                encode_cache.move_to_end(key)
+                return cached
+            encode_req.infer([frame])
+            img_lo_pad = np.array(encode_req.get_output_tensor(0).data, copy=True)
+            feat_pad = np.array(encode_req.get_output_tensor(1).data, copy=True)
+            encode_cache[key] = (img_lo_pad, feat_pad)
+            if len(encode_cache) > ENCODE_CACHE_MAX:
+                encode_cache.popitem(last=False)
+            return img_lo_pad, feat_pad
+
+        def emit_copy(frame: np.ndarray) -> bool:
+            nonlocal seq_counter
+            if not wait_backpressure(seq_counter):
+                return False
+            seq = seq_counter
+            seq_counter += 1
+            mv = memoryview(frame).cast("B")
+            with write_lock:
+                pending[seq] = mv
+                flush_ready_locked()
+            return True
+
+        def emit_rife(fid0: int, f0: np.ndarray, fid1: int, f1: np.ndarray, frac: float) -> bool:
+            nonlocal seq_counter
+            if not wait_backpressure(seq_counter):
+                return False
+            seq = seq_counter
+            seq_counter += 1
+            if args.no_sub_guard:
+                f0_clean, m0_gpu, comp_m0 = f0, sub_tracker.zero_gpu_mask, None
+                f1_clean, m1_gpu, comp_m1 = f1, sub_tracker.zero_gpu_mask, None
+            else:
+                use0, use1 = sub_tracker.verify_subtitle_pair(fid0, f0, fid1, f1)
+                f0_clean, m0_gpu, comp_m0 = sub_tracker.get_prepared_sub(fid0, f0, use0)
+                f1_clean, m1_gpu, comp_m1 = sub_tracker.get_prepared_sub(fid1, f1, use1)
+            sig0 = 1 if comp_m0 is not None else 0
+            sig1 = 1 if comp_m1 is not None else 0
+            ts_arr = np.array([[[[frac]]]], dtype=np.float32)
+            if use_split_encode:
+                img0_lo, feat0 = get_encoded(fid0, sig0, f0_clean)
+                img1_lo, feat1 = get_encoded(fid1, sig1, f1_clean)
+                aiq.start_async(
+                    [f0_clean, f1_clean, img0_lo, img1_lo, feat0, feat1, ts_arr, m0_gpu, m1_gpu],
+                    userdata=(
+                        seq,
+                        f0,
+                        f1,
+                        frac,
+                        f0_clean,
+                        f1_clean,
+                        m0_gpu,
+                        m1_gpu,
+                        comp_m0,
+                        comp_m1,
+                        img0_lo,
+                        img1_lo,
+                        feat0,
+                        feat1,
+                        ts_arr,
+                    ),
+                )
+            else:
+                aiq.start_async(
+                    [f0_clean, f1_clean, ts_arr, m0_gpu, m1_gpu],
+                    userdata=(
+                        seq,
+                        f0,
+                        f1,
+                        frac,
+                        f0_clean,
+                        f1_clean,
+                        m0_gpu,
+                        m1_gpu,
+                        comp_m0,
+                        comp_m1,
+                        ts_arr,
+                    ),
+                )
+            return True
+
+        eof_reached = False
+        pushed_back: Optional[Tuple[int, np.ndarray]] = None
+        src_idx_cursor = 0
+        raw_fid_counter = 0
+
+        def pull_raw() -> Optional[Tuple[int, np.ndarray]]:
+            nonlocal eof_reached, pushed_back, raw_fid_counter
+            if pushed_back is not None:
+                f = pushed_back
+                pushed_back = None
+                return f
+            if eof_reached:
+                return None
+            while check_alive():
+                try:
+                    f = dec_q.get(timeout=0.2)
+                    if f is None:
+                        eof_reached = True
+                        return None
+                    fid = raw_fid_counter
+                    raw_fid_counter += 1
+                    return (fid, f)
+                except queue.Empty:
+                    continue
+            return None
+
+        def next_span():
+            nonlocal src_idx_cursor, pushed_back
+            item0 = pull_raw()
+            if item0 is None:
+                return None
+            fid0, f0 = item0
+            s_start = src_idx_cursor
+            src_idx_cursor += 1
+            span_len = 1
+            while span_len < 4:
+                item_n = pull_raw()
+                if item_n is None:
+                    return (s_start, src_idx_cursor, fid0, f0, -1, None, False)
+                fid_n, fn = item_n
+                mean_d, hot, _ = pair_metrics(f0, fn)
+                if mean_d < DUP_MEAN_THRESH and hot < DUP_HOT_THRESH:
+                    src_idx_cursor += 1
+                    span_len += 1
+                else:
+                    pushed_back = item_n
+                    return (s_start, src_idx_cursor, fid0, f0, fid_n, fn, False)
+            return (s_start, src_idx_cursor, fid0, f0, -1, None, True)
+
+        ratio = src_fps / dst_fps
+        out_m = 0
+        t_loop_start = time.monotonic()
+        last_status_t = t_loop_start
+        dst_fps_float = float(dst_fps)
+
+        while check_alive():
+            span = next_span()
+            if span is None:
+                break
+            s_start, s_end, fid_cur, f_cur, fid_next, f_next, is_hold = span
+            span_len = s_end - s_start
+            is_cut = False
+            if not is_hold and f_next is not None:
+                c_mean, _, c_hot25 = pair_metrics(f_cur, f_next)
+                is_cut = (c_mean > CUT_MEAN_THRESH) or (c_hot25 > CUT_HOT25_THRESH)
+                if is_cut:
+                    with stats_lock:
+                        stats["cut_spans"] += 1
+
+            while check_alive():
+                t_out_frac = out_m * ratio
+                if t_out_frac >= s_end:
+                    break
+                frac = float(t_out_frac - s_start) / float(span_len)
+                if is_hold or f_next is None:
+                    ok = emit_copy(f_cur)
+                elif is_cut:
+                    with stats_lock:
+                        stats["cut_bypasses"] += 1
+                    ok = emit_copy(f_cur if frac < 0.5 else f_next)
+                elif frac < 0.02:
+                    ok = emit_copy(f_cur)
+                elif frac > 0.98:
+                    ok = emit_copy(f_next)
+                else:
+                    with stats_lock:
+                        stats["rife_frames"] += 1
+                    ok = emit_rife(fid_cur, f_cur, fid_next, f_next, frac)
+                if not ok:
+                    break
+                out_m += 1
+
+                now = time.monotonic()
+                if now - last_status_t >= 0.5:
+                    elapsed = max(0.01, now - t_loop_start)
+                    vid_sec = out_m / dst_fps_float
+                    with stats_lock:
+                        hf = stats["heavy_frames"]
+                        sg = stats["sub_guards"]
+                    write_status_file(
+                        status_file,
+                        {
+                            "res": f"{out_w}×{out_h}",
+                            "fps_label": f"{target_int}fps",
+                            "speed": round(vid_sec / elapsed, 2),
+                            "rendered_sec": round(vid_sec, 1),
+                            "hybrid": heavy_req is not None,
+                            "heavy_frames": hf,
+                            "sub_guards": sg,
+                        },
+                    )
+                    last_status_t = now
+
+        aiq.wait_all()
+        post_q.put(None)
+        post_thread.join(timeout=30.0)
+        with write_lock:
+            flush_ready_locked()
+        enc_q.put(None)
+        enc_thread.join(timeout=5.0)
+        if not stop_event.is_set():
+            enc_proc.wait(timeout=30.0)
+        t_loop_end = time.monotonic()
+
+        if args.headless_out:
+            vid_sec = out_m / dst_fps_float
+            compile_s = t_compile_done - t_pipeline_start
+            loop_s = max(0.001, t_loop_end - t_loop_start)
+            wall_s = max(0.001, t_loop_end - t_pipeline_start)
+            with stats_lock:
+                st_snap = dict(stats)
+            summary = {
+                "target_fps": target_int,
+                "device": device,
+                "out_frames": out_m,
+                "vid_sec": round(vid_sec, 3),
+                "compile_s": round(compile_s, 3),
+                "loop_s": round(loop_s, 3),
+                "wall_s": round(wall_s, 3),
+                "steady_rt": round(vid_sec / loop_s, 2),
+                "wall_rt": round(vid_sec / wall_s, 2),
+                "use_split_encode": use_split_encode,
+                "heavy_enabled": heavy_req is not None,
+                "sub_guard_enabled": not args.no_sub_guard,
+                **st_snap,
+            }
+            sys.stderr.write("RIFE_HEADLESS_STATS=" + json.dumps(summary) + "\n")
+
+        if mpv_proc is not None:
+            while mpv_proc.poll() is None and not stop_event.is_set():
+                time.sleep(0.25)
+
+        return 0
+    except Exception as exc:
+        if mpv_proc is None:
+            write_handoff(args.handoff_file, "error", str(exc))
+        raise
+    finally:
+        stop_event.set()
+        for fd in list(open_fds):
+            safe_close_fd(fd)
+        terminate_proc(dec_proc)
+        terminate_proc(enc_proc)
+        if mpv_proc is not None and mpv_proc.poll() is None:
+            terminate_proc(mpv_proc)
+        shutil.rmtree(workdir, ignore_errors=True)

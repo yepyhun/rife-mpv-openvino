@@ -1,0 +1,35 @@
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Model weights, archives & compiled OpenVINO caches
+*.onnx
+*.7z
+*.blob
+*.cl_cache
+
+# Media & test outputs
+*.mkv
+*.mp4
+*.webm
+*.mov
+*.avi
+*.y4m
+*.yuv
+
+# OS, editor & temporary scratch files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+*.tmp
+*.bak
+scratch/
+tmp/

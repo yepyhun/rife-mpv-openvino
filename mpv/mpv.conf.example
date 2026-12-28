@@ -1,0 +1,28 @@
+# Minimal recommended mpv configuration for smooth anime playback + OpenVINO RIFE
+# Copy relevant lines into ~/.config/mpv/mpv.conf
+
+# Video output & zero-copy Vulkan / VA-API hardware decoding
+vo=gpu-next
+gpu-api=vulkan
+hwdec=vaapi
+hwdec-codecs=all
+
+# Smooth native 24p cadence on 120Hz displays (zero ghosting)
+video-sync=display-resample
+interpolation=yes
+tscale=oversample
+
+# Clean, fast scalers (leaves GPU headroom for RIFE)
+scale=spline36
+cscale=spline36
+dscale=hermite
+scale-antiring=0.7
+deband=yes
+
+# Optional: uncomment if you have CAS-scaled.glsl installed in ~/.config/mpv/shaders/
+# glsl-shaders="~~/shaders/CAS-scaled.glsl"
+
+# Demuxer cache
+cache=yes
+demuxer-max-bytes=150MiB
+demuxer-max-back-bytes=75MiB
