@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from .config import (
+    CUT_HOT25_THRESH,
     CUT_MEAN_THRESH,
     DUP_MEAN_THRESH,
     FFPROBE_BIN,
@@ -258,9 +259,136 @@ def pair_metrics(a: np.ndarray, b: np.ndarray) -> Tuple[float, float, float]:
     mean_d = float(diff.mean()) / 255.0
     if mean_d < DUP_MEAN_THRESH:
         return mean_d, float((diff > 6).mean()), 0.0
-    if mean_d >= CUT_MEAN_THRESH:
-        return mean_d, 1.0, 1.0
     return mean_d, 1.0, float((diff > 25).mean())
+
+
+def _pool_thumbnail(arr: np.ndarray, th: int = 10, tw: int = 16) -> np.ndarray:
+    """Average-pool a strided (H, W, 3) float32 frame into a coarse (th, tw, 3) thumbnail."""
+    h, w = arr.shape[:2]
+    if h % th == 0 and w % tw == 0:
+        return arr.reshape(th, h // th, tw, w // tw, -1).mean(axis=(1, 3))
+    if h < th or w < tw:
+        yi = np.linspace(0, max(0, h - 1), th, dtype=np.intp)
+        xi = np.linspace(0, max(0, w - 1), tw, dtype=np.intp)
+        return arr[np.ix_(yi, xi)]
+    ye = np.linspace(0, h, th + 1, dtype=np.intp)
+    xe = np.linspace(0, w, tw + 1, dtype=np.intp)
+    yh = (ye[1:] - ye[:-1]).astype(np.float32)[:, None, None]
+    xw = (xe[1:] - xe[:-1]).astype(np.float32)[None, :, None]
+    row_mean = np.add.reduceat(arr, ye[:-1], axis=0) / yh
+    return np.add.reduceat(row_mean, xe[:-1], axis=1) / xw
+
+
+def is_scene_cut(a: np.ndarray, b: np.ndarray, mean_d: float, hot25: float) -> bool:
+    """2-stage flash-proof scene-cut detector (<0.09ms amortized).
+
+    Stage 1 fast-rejects ~95% of frames using precomputed ``(mean_d, hot25)``.
+    Stage 2 runs symmetric per-channel affine (gain + offset) alignment and a
+    coarse 10x16 thumbnail NCC so bright magic flashes/glows and same-shot
+    motion route to RIFE Hybrid while hard cuts (including dark-scene cuts and
+    cuts to/from solid black/white) are caught reliably.
+    """
+    if mean_d <= CUT_MEAN_THRESH and hot25 <= CUT_HOT25_THRESH:
+        return False
+
+    a12 = a[0, ::12, ::12, :].astype(np.float32)
+    b12 = b[0, ::12, ::12, :].astype(np.float32)
+
+    ma = a12.mean(axis=(0, 1), keepdims=True)
+    mb = b12.mean(axis=(0, 1), keepdims=True)
+    a_zm = a12 - ma
+    b_zm = b12 - mb
+    sa = np.sqrt((a_zm * a_zm).mean(axis=(0, 1), keepdims=True))
+    sb = np.sqrt((b_zm * b_zm).mean(axis=(0, 1), keepdims=True))
+
+    s_max = max(float(sa.mean()), float(sb.mean()))
+    if s_max < 1.0:
+        return bool(mean_d > 0.30)
+
+    g_ab = np.clip(sb / np.maximum(sa, 1e-3), 0.5, 2.0)
+    g_ba = np.clip(sa / np.maximum(sb, 1e-3), 0.5, 2.0)
+
+    d_ab = a_zm * g_ab
+    d_ab += mb
+    np.clip(d_ab, 0.0, 255.0, out=d_ab)
+    d_ab -= b12
+    np.abs(d_ab, out=d_ab)
+
+    d_ba = b_zm * g_ba
+    d_ba += ma
+    np.clip(d_ba, 0.0, 255.0, out=d_ba)
+    d_ba -= a12
+    np.abs(d_ba, out=d_ba)
+
+    aff_m = max(float(d_ab.mean()), float(d_ba.mean())) / 255.0
+    aff_h25 = max(float((d_ab > 25.0).mean()), float((d_ba > 25.0).mean()))
+    if aff_m > 0.145 or aff_h25 > 0.45:
+        return True
+
+    rel_aff = (aff_m * 255.0) / s_max
+    if aff_m <= 0.115 and rel_aff <= 0.70:
+        return False
+
+    ta = _pool_thumbnail(a12, 10, 16)
+    tb = _pool_thumbnail(b12, 10, 16)
+    ta -= ta.mean(axis=(0, 1), keepdims=True)
+    tb -= tb.mean(axis=(0, 1), keepdims=True)
+    denom = float(np.sqrt((ta * ta).sum() * (tb * tb).sum()))
+    tncc = float((ta * tb).sum() / denom) if denom >= 1e-6 else 0.0
+
+    return bool((aff_m > 0.115 and tncc < 0.65) or (rel_aff > 0.70 and tncc < 0.55))
+
+
+def is_monotonic_fade_dup(
+    f0: np.ndarray,
+    f1: np.ndarray,
+    f2: np.ndarray,
+    m01: float,
+    h25_01: float,
+    m12: float,
+    h25_12: float,
+) -> bool:
+    """5-gate monotonic fade-on-2s duplicate detector (Gate 6 span_len<=2 in pipeline).
+
+    Detects held anime cels overlaid with a smooth monotonic glow/fade so on-2s
+    character motion interpolates cleanly instead of stuttering, while blocking
+    fade-to-black tails, strobes, pans, sparks, and localized mouth flaps.
+    """
+    # Gate 1: small smooth diff between f0 and f1 (no crisp cel edges)
+    if not (DUP_MEAN_THRESH <= m01 < 0.016 and h25_01 < 0.002):
+        return False
+
+    # Gate 2: 1-frame lookahead cel-jump confirmation (blocks pure fade-to-black tails)
+    if f2 is None or h25_12 < 0.015:
+        return False
+
+    a12 = f0[0, ::12, ::12, :].astype(np.float32)
+    b12 = f1[0, ::12, ::12, :].astype(np.float32)
+    c12 = f2[0, ::12, ::12, :].astype(np.float32)
+
+    diff01 = b12 - a12
+    dL01 = float(diff01.mean()) / 255.0
+    dL12 = float((c12 - b12).mean()) / 255.0
+
+    # Gate 3: non-trivial global luminance drift (blocks soft-gradient pans)
+    if abs(dL01) < 0.0025:
+        return False
+
+    # Gate 4: monotonic brightness direction (blocks strobes/flicker)
+    if not ((dL01 * dL12 >= 0.0) or (abs(dL12) < 0.003)):
+        return False
+
+    # Gate 5: 6x8 block mean-subtracted local motion check (blocks sharp pans, sparks, mouth flaps)
+    h, w = diff01.shape[:2]
+    bh, bw = h // 6, w // 8
+    if bh < 1 or bw < 1:
+        return False
+    blk = diff01[: 6 * bh, : 8 * bw, :].reshape(6, bh, 8, bw, 3)
+    blk_mean = blk.mean(axis=(1, 3), keepdims=True)
+    local_res = np.abs(blk - blk_mean)
+    loc_h15 = float((local_res > 15.0).mean())
+    max_block_mean_abs = float(local_res.mean(axis=(1, 3, 4)).max()) / 255.0
+    return bool(loc_h15 < 0.003 and max_block_mean_abs < 0.020)
 
 
 def terminate_proc(proc: Optional[subprocess.Popen]) -> None:

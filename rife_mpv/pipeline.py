@@ -24,8 +24,6 @@ import numpy as np
 from .config import (
     CACHE_DIR,
     CAS_SHADER,
-    CUT_HOT25_THRESH,
-    CUT_MEAN_THRESH,
     DUP_HOT_THRESH,
     DUP_MEAN_THRESH,
     ENCODE_CACHE_MAX,
@@ -35,10 +33,18 @@ from .config import (
     MIN_TMP_FREE_BYTES,
     MODEL_PATH,
     MPV_BIN,
+    TILE_EXTREME_BLEND_KIN_GATE,
     TILE_EXTREME_BLEND_THRESH,
+    TILE_EXTREME_DISP_THRESH,
+    TILE_EXTREME_KIN_BLEND_GATE,
+    TILE_EXTREME_KIN_THRESH,
     TILE_EXTREME_WARP_BLEND_GATE,
     TILE_EXTREME_WARP_THRESH,
+    TILE_HEAVY_BLEND_KIN_GATE,
     TILE_HEAVY_BLEND_THRESH,
+    TILE_HEAVY_DISP_THRESH,
+    TILE_HEAVY_KIN_BLEND_GATE,
+    TILE_HEAVY_KIN_THRESH,
     TILE_HEAVY_WARP_BLEND_GATE,
     TILE_HEAVY_WARP_THRESH,
     VAAPI_DEV,
@@ -47,6 +53,8 @@ from .media import (
     fallback_to_standard_mpv,
     ffmpeg_http_input_flags,
     is_http_url,
+    is_monotonic_fade_dup,
+    is_scene_cut,
     mpv_window_args,
     notify,
     pair_metrics,
@@ -62,7 +70,7 @@ from .media import (
 from .models import (
     build_native_rife_model,
     build_ov_compile_props,
-    build_split_lite_models,
+    build_split_rife_models,
     pick_flow_dims,
 )
 from .subtitle import (
@@ -97,11 +105,12 @@ class SpeedEstimator:
         self.ema_alpha = ema_alpha
         self._samples: Deque[Tuple[float, float]] = deque()
         self._ema: Optional[float] = None
+        self._safe_ema: Optional[float] = None
         self._seen_rife = False
         self._rife_start_wall: Optional[float] = None
 
-    def update(self, now: float, vid_sec: float, rife_frames: int) -> Tuple[float, bool]:
-        """Record a sample and return (steady_speed, speed_ready)."""
+    def update(self, now: float, vid_sec: float, rife_frames: int) -> Tuple[float, float, bool]:
+        """Record a sample and return (steady_speed, safe_speed, speed_ready)."""
         wall_elapsed = max(0.01, now - self.t_loop_start)
 
         if rife_frames > 0 and not self._seen_rife:
@@ -110,6 +119,7 @@ class SpeedEstimator:
             if vid_sec > 2.0 and len(self._samples) > 0:
                 self._samples.clear()
                 self._ema = None
+                self._safe_ema = None
 
         if vid_sec > 0.0 and wall_elapsed >= self.warmup_wall:
             self._samples.append((now, vid_sec))
@@ -118,6 +128,7 @@ class SpeedEstimator:
                 self._samples.popleft()
 
         speed = 0.0
+        speed_safe = 0.0
         if len(self._samples) >= 2 and (self._samples[-1][0] - self._samples[0][0]) >= 1.5:
             t0, v0 = self._samples[0]
             tn, vn = self._samples[-1]
@@ -140,8 +151,16 @@ class SpeedEstimator:
             else:
                 self._ema = self.ema_alpha * raw_steady + (1.0 - self.ema_alpha) * self._ema
             speed = self._ema
+
+            if self._safe_ema is None:
+                self._safe_ema = raw_steady
+            else:
+                alpha_safe = 0.35 if raw_steady < self._safe_ema else 0.04
+                self._safe_ema = alpha_safe * raw_steady + (1.0 - alpha_safe) * self._safe_ema
+            speed_safe = self._safe_ema
         elif vid_sec > 0.0:
             speed = vid_sec / wall_elapsed
+            speed_safe = speed
 
         has_real_rife = (
             rife_frames >= int(self.dst_fps * 2.0)
@@ -155,7 +174,7 @@ class SpeedEstimator:
             and (self._samples[-1][0] - self._samples[0][0]) >= 3.0
             and (has_real_rife or wall_elapsed >= 12.0)
         )
-        return round(speed, 2), speed_ready
+        return round(speed, 2), round(speed_safe, 2), speed_ready
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
@@ -192,8 +211,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         target_int = int(args.target_fps)
         device = args.device
         explicit_buf = args.buffer_secs is not None
-        min_buf = 10 if target_int <= 30 else 20
-        buf_secs = max(1, int(args.buffer_secs)) if explicit_buf else (12 if target_int <= 30 else 25)
+        min_buf = 14 if target_int <= 30 else 20
+        buf_secs = max(1, int(args.buffer_secs)) if explicit_buf else (18 if target_int <= 30 else 25)
         max_buf = max(min_buf, int(args.max_buffer))
         max_wait = max(10, int(args.max_wait))
         start_offset = float(args.start) if (args.start is not None and args.start >= 3.0) else 0.0
@@ -255,9 +274,22 @@ def run_pipeline(args: argparse.Namespace) -> int:
         use_split_encode = True
         encode_req = None
         feat_dtype = np.float16 if device.upper().startswith("GPU") else np.float32
+        tier1_is_heavy = (out_h <= 720) and (not args.no_heavy) and os.path.isfile(HEAVY_MODEL_PATH)
+        tier1_path = HEAVY_MODEL_PATH if tier1_is_heavy else MODEL_PATH
+        tier1_pad = 64 if tier1_is_heavy else 128
+        tier1_prefix = "rife_v425_heavy" if tier1_is_heavy else "rife_v425_lite"
         try:
-            _, encode_model, lite_model = build_split_lite_models(
-                MODEL_PATH, out_h, out_w, flow_h, flow_w, core=core, feat_dtype=feat_dtype
+            _, encode_model, tier1_model = build_split_rife_models(
+                tier1_path,
+                out_h,
+                out_w,
+                flow_h,
+                flow_w,
+                core=core,
+                feat_dtype=feat_dtype,
+                pad_align=tier1_pad,
+                with_err_tiles=True,
+                name_prefix=tier1_prefix,
             )
             encode_compiled = core.compile_model(
                 encode_model,
@@ -265,45 +297,84 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 build_ov_compile_props(device, "LATENCY"),
             )
             compiled = core.compile_model(
-                lite_model,
+                tier1_model,
                 device,
                 build_ov_compile_props(device, "THROUGHPUT"),
             )
             encode_req = encode_compiled.create_infer_request()
         except Exception as exc:
-            sys.stderr.write(f"Split /encode fallback to unsplit lite: {exc}\n")
+            sys.stderr.write(f"Split /encode fallback to unsplit {tier1_prefix}: {exc}\n")
             use_split_encode = False
-            _, lite_model = build_native_rife_model(
-                MODEL_PATH, out_h, out_w, flow_h, flow_w, with_err_tiles=True, core=core, name_prefix="rife_v425_lite"
+            _, tier1_model = build_native_rife_model(
+                tier1_path,
+                out_h,
+                out_w,
+                flow_h,
+                flow_w,
+                with_err_tiles=True,
+                core=core,
+                name_prefix=tier1_prefix,
             )
             compiled = core.compile_model(
-                lite_model,
+                tier1_model,
                 device,
                 build_ov_compile_props(device, "THROUGHPUT"),
             )
 
         heavy_req = None
-        if not args.no_heavy and os.path.isfile(HEAVY_MODEL_PATH):
+        heavy_encode_req = None
+        use_split_heavy = False
+        if (not tier1_is_heavy) and (not args.no_heavy) and os.path.isfile(HEAVY_MODEL_PATH):
             try:
-                _, heavy_model = build_native_rife_model(
+                _, h_enc_model, h_fw_model = build_split_rife_models(
                     HEAVY_MODEL_PATH,
                     out_h,
                     out_w,
                     flow_h,
                     flow_w,
-                    with_err_tiles=False,
                     core=core,
+                    feat_dtype=feat_dtype,
+                    pad_align=64,
+                    with_err_tiles=False,
                     name_prefix="rife_v425_heavy",
                 )
-                heavy_compiled = core.compile_model(
-                    heavy_model,
+                h_enc_compiled = core.compile_model(
+                    h_enc_model,
                     device,
                     build_ov_compile_props(device, "LATENCY"),
                 )
-                heavy_req = heavy_compiled.create_infer_request()
-            except Exception as exc:
-                sys.stderr.write(f"Heavy fallback model disabled ({exc})\n")
-                heavy_req = None
+                h_fw_compiled = core.compile_model(
+                    h_fw_model,
+                    device,
+                    build_ov_compile_props(device, "LATENCY"),
+                )
+                heavy_encode_req = h_enc_compiled.create_infer_request()
+                heavy_req = h_fw_compiled.create_infer_request()
+                use_split_heavy = True
+            except Exception as exc_split:
+                sys.stderr.write(f"Split heavy fallback to unsplit heavy ({exc_split})\n")
+                try:
+                    _, heavy_model = build_native_rife_model(
+                        HEAVY_MODEL_PATH,
+                        out_h,
+                        out_w,
+                        flow_h,
+                        flow_w,
+                        with_err_tiles=False,
+                        core=core,
+                        name_prefix="rife_v425_heavy",
+                    )
+                    heavy_compiled = core.compile_model(
+                        heavy_model,
+                        device,
+                        build_ov_compile_props(device, "LATENCY"),
+                    )
+                    heavy_req = heavy_compiled.create_infer_request()
+                except Exception as exc:
+                    sys.stderr.write(f"Heavy fallback model disabled ({exc})\n")
+                    heavy_req = None
+
+        hybrid_active = tier1_is_heavy or (heavy_req is not None)
 
         t_compile_done = time.monotonic()
         if args.prewarm_only:
@@ -319,6 +390,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "res": f"{out_w}×{out_h}",
                 "fps_label": f"{target_int}fps",
                 "speed": 0.0,
+                "speed_safe": 0.0,
                 "speed_ready": False,
                 "rendered_sec": 0.0,
                 "remaining_sec": round(remaining_sec, 1),
@@ -326,9 +398,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "min_buf": min_buf,
                 "max_buf": max_buf,
                 "max_wait": max_wait,
-                "hybrid": heavy_req is not None,
+                "hybrid": hybrid_active,
+                "tier1": "heavy" if tier1_is_heavy else "lite",
                 "heavy_frames": 0,
                 "sub_guards": 0,
+                "eof": False,
             },
         )
         write_status_file(
@@ -634,7 +708,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
         stats = {
             "heavy_frames": 0,
             "sub_guards": 0,
-            "sub_static_skips": 0,
             "extreme_bypasses": 0,
             "cut_bypasses": 0,
             "cut_spans": 0,
@@ -666,10 +739,33 @@ def run_pipeline(args: argparse.Namespace) -> int:
             finally:
                 flushing = False
 
-        # Thread 3: Post-check quality gate (Heavy fallback + verified crisp subtitle glyph restoration)
+        # Thread 3: Post-check quality gate (4-ch GPU err_tiles + Heavy fallback + full-res alpha-matte subs)
         # Never runs heavy GPU infer inside OpenVINO's AsyncInferQueue C++ callback.
         tile_h = (out_h + 63) // 64
         sub_row_start, sub_y0, sub_y1, sub_x0, sub_x1 = compute_subtitle_roi(out_h, out_w, tile_h)
+        res_scale = max(1.0, out_h / 720.0)
+        ext_k_gate = TILE_EXTREME_BLEND_KIN_GATE * res_scale
+        ext_k_thresh = TILE_EXTREME_KIN_THRESH * res_scale
+        ext_d_thresh = TILE_EXTREME_DISP_THRESH * res_scale
+        heavy_k_gate = TILE_HEAVY_BLEND_KIN_GATE * res_scale
+        heavy_k_thresh = TILE_HEAVY_KIN_THRESH * res_scale
+        heavy_d_thresh = TILE_HEAVY_DISP_THRESH * res_scale
+        heavy_encode_cache: "OrderedDict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]]" = OrderedDict()
+
+        def get_heavy_encoded(fid: int, mask_sig: int, frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            key = (fid, mask_sig)
+            cached = heavy_encode_cache.get(key)
+            if cached is not None:
+                heavy_encode_cache.move_to_end(key)
+                return cached
+            heavy_encode_req.infer([frame])
+            img_lo_pad = np.array(heavy_encode_req.get_output_tensor(0).data, copy=True)
+            feat_pad = np.array(heavy_encode_req.get_output_tensor(1).data, copy=True)
+            heavy_encode_cache[key] = (img_lo_pad, feat_pad)
+            if len(heavy_encode_cache) > 6:
+                heavy_encode_cache.popitem(last=False)
+            return img_lo_pad, feat_pad
+
         post_q: "queue.Queue[Optional[Tuple[Any, ...]]]" = queue.Queue()
 
         def post_worker():
@@ -684,44 +780,75 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         seq,
                         out_u8,
                         err_tiles,
+                        fid0,
                         f0,
+                        fid1,
                         f1,
                         frac,
                         f0_clean,
                         f1_clean,
                         m0_gpu,
                         m1_gpu,
-                        comp_m0,
-                        comp_m1,
+                        prep0,
+                        prep1,
+                        same_sub,
                     ) = item
                     src_f = f0 if frac < 0.5 else f1
 
                     b_tiles = err_tiles[0, 0]
                     w_tiles = err_tiles[0, 1]
-                    max_blend = float(b_tiles.max())
-                    is_extreme = (max_blend > TILE_EXTREME_BLEND_THRESH) or bool(
-                        ((w_tiles > TILE_EXTREME_WARP_THRESH) & (b_tiles > TILE_EXTREME_WARP_BLEND_GATE)).any()
-                    )
+                    k_tiles = err_tiles[0, 2]
+                    d_tiles = err_tiles[0, 3]
+                    is_extreme = bool((
+                        ((b_tiles > TILE_EXTREME_BLEND_THRESH) & (k_tiles > ext_k_gate))
+                        | ((w_tiles > TILE_EXTREME_WARP_THRESH) & (b_tiles > TILE_EXTREME_WARP_BLEND_GATE) & (k_tiles > ext_k_gate))
+                        | ((k_tiles > ext_k_thresh) & (d_tiles > ext_d_thresh) & (b_tiles > TILE_EXTREME_KIN_BLEND_GATE))
+                    ).any())
 
                     if is_extreme:
                         final_buf: Any = memoryview(src_f).cast("B")
                         with stats_lock:
                             stats["extreme_bypasses"] += 1
                     else:
-                        is_heavy = (max_blend > TILE_HEAVY_BLEND_THRESH) or bool(
-                            ((w_tiles > TILE_HEAVY_WARP_THRESH) & (b_tiles > TILE_HEAVY_WARP_BLEND_GATE)).any()
-                        )
-                        if heavy_req is not None and is_heavy:
-                            ts_h = np.array([[[[frac]]]], dtype=np.float32)
-                            heavy_req.infer([f0_clean, f1_clean, ts_h, m0_gpu, m1_gpu])
-                            out_u8 = np.array(heavy_req.get_output_tensor(0).data, copy=True)
+                        if tier1_is_heavy:
                             with stats_lock:
                                 stats["heavy_frames"] += 1
+                        elif heavy_req is not None:
+                            is_heavy = bool((
+                                ((b_tiles > TILE_HEAVY_BLEND_THRESH) & (k_tiles > heavy_k_gate))
+                                | ((w_tiles > TILE_HEAVY_WARP_THRESH) & (b_tiles > TILE_HEAVY_WARP_BLEND_GATE) & (k_tiles > heavy_k_gate))
+                                | ((k_tiles > heavy_k_thresh) & (d_tiles > heavy_d_thresh) & (b_tiles > TILE_HEAVY_KIN_BLEND_GATE))
+                            ).any())
+                            if is_heavy:
+                                # Time-symmetric swap for frac > 0.5 avoids RIFE v4.25 t>0.5 asymmetry
+                                if frac > 0.5:
+                                    ts_h = np.array([[[[1.0 - frac]]]], dtype=np.float32)
+                                    a_c, b_c = f1_clean, f0_clean
+                                    ma_g, mb_g = m1_gpu, m0_gpu
+                                    a_fid, b_fid = fid1, fid0
+                                    a_sig = 1 if prep1 is not None else 0
+                                    b_sig = 1 if prep0 is not None else 0
+                                else:
+                                    ts_h = np.array([[[[frac]]]], dtype=np.float32)
+                                    a_c, b_c = f0_clean, f1_clean
+                                    ma_g, mb_g = m0_gpu, m1_gpu
+                                    a_fid, b_fid = fid0, fid1
+                                    a_sig = 1 if prep0 is not None else 0
+                                    b_sig = 1 if prep1 is not None else 0
 
-                        comp_m = comp_m0 if frac < 0.5 else comp_m1
-                        if comp_m is not None:
+                                if use_split_heavy and heavy_encode_req is not None:
+                                    h_img0, h_feat0 = get_heavy_encoded(a_fid, a_sig, a_c)
+                                    h_img1, h_feat1 = get_heavy_encoded(b_fid, b_sig, b_c)
+                                    heavy_req.infer([a_c, b_c, h_img0, h_img1, h_feat0, h_feat1, ts_h, ma_g, mb_g])
+                                else:
+                                    heavy_req.infer([a_c, b_c, ts_h, ma_g, mb_g])
+                                out_u8 = np.array(heavy_req.get_output_tensor(0).data, copy=True)
+                                with stats_lock:
+                                    stats["heavy_frames"] += 1
+
+                        if prep0 is not None or prep1 is not None:
                             if composite_verified_sub_inplace(
-                                out_u8, src_f, comp_m, sub_y0, sub_y1, sub_x0, sub_x1
+                                out_u8, f0, f1, frac, prep0, prep1, same_sub
                             ):
                                 with stats_lock:
                                     stats["sub_guards"] += 1
@@ -743,12 +870,40 @@ def run_pipeline(args: argparse.Namespace) -> int:
         def on_infer_done(req, userdata):
             if stop_event.is_set():
                 return
-            seq, f0, f1, frac, f0_clean, f1_clean, m0_gpu, m1_gpu, comp_m0, comp_m1 = userdata[:10]
+            (
+                seq,
+                fid0,
+                f0,
+                fid1,
+                f1,
+                frac,
+                f0_clean,
+                f1_clean,
+                m0_gpu,
+                m1_gpu,
+                prep0,
+                prep1,
+                same_sub,
+            ) = userdata[:13]
             out_u8 = np.array(req.get_output_tensor(0).data, copy=True)
             err_tiles = np.array(req.get_output_tensor(1).data, copy=True)
-            post_q.put(
-                (seq, out_u8, err_tiles, f0, f1, frac, f0_clean, f1_clean, m0_gpu, m1_gpu, comp_m0, comp_m1)
-            )
+            post_q.put((
+                seq,
+                out_u8,
+                err_tiles,
+                fid0,
+                f0,
+                fid1,
+                f1,
+                frac,
+                f0_clean,
+                f1_clean,
+                m0_gpu,
+                m1_gpu,
+                prep0,
+                prep1,
+                same_sub,
+            ))
 
         aiq.set_callback(on_infer_done)
 
@@ -807,71 +962,87 @@ def run_pipeline(args: argparse.Namespace) -> int:
             seq = seq_counter
             seq_counter += 1
             if args.no_sub_guard:
-                f0_clean, m0_gpu, comp_m0 = f0, sub_tracker.zero_gpu_mask, None
-                f1_clean, m1_gpu, comp_m1 = f1, sub_tracker.zero_gpu_mask, None
+                f0_clean, m0_gpu, prep0 = f0, sub_tracker.zero_gpu_mask, None
+                f1_clean, m1_gpu, prep1 = f1, sub_tracker.zero_gpu_mask, None
+                same_sub = False
             else:
-                use0, use1 = sub_tracker.verify_subtitle_pair(fid0, f0, fid1, f1)
-                if sub_tracker.last_pair_static_skip:
-                    with stats_lock:
-                        stats["sub_static_skips"] += 1
-                f0_clean, m0_gpu, comp_m0 = sub_tracker.get_prepared_sub(fid0, f0, use0)
-                f1_clean, m1_gpu, comp_m1 = sub_tracker.get_prepared_sub(fid1, f1, use1)
-            sig0 = 1 if comp_m0 is not None else 0
-            sig1 = 1 if comp_m1 is not None else 0
-            ts_arr = np.array([[[[frac]]]], dtype=np.float32)
+                use0, use1, same_sub = sub_tracker.verify_subtitle_pair(fid0, f0, fid1, f1)
+                f0_clean, m0_gpu, prep0 = sub_tracker.get_prepared_sub(fid0, f0, use0)
+                f1_clean, m1_gpu, prep1 = sub_tracker.get_prepared_sub(fid1, f1, use1)
+            sig0 = 1 if prep0 is not None else 0
+            sig1 = 1 if prep1 is not None else 0
+
+            # Time-symmetric swap for frac > 0.5 keeps RIFE in its cleaner [0, 0.5] regime (0 extra GPU cost)
+            if frac > 0.5:
+                ts_arr = np.array([[[[1.0 - frac]]]], dtype=np.float32)
+                a_clean, b_clean = f1_clean, f0_clean
+                ma_gpu, mb_gpu = m1_gpu, m0_gpu
+                a_fid, b_fid = fid1, fid0
+                a_sig, b_sig = sig1, sig0
+            else:
+                ts_arr = np.array([[[[frac]]]], dtype=np.float32)
+                a_clean, b_clean = f0_clean, f1_clean
+                ma_gpu, mb_gpu = m0_gpu, m1_gpu
+                a_fid, b_fid = fid0, fid1
+                a_sig, b_sig = sig0, sig1
+
             if use_split_encode:
-                img0_lo, feat0 = get_encoded(fid0, sig0, f0_clean)
-                img1_lo, feat1 = get_encoded(fid1, sig1, f1_clean)
+                img_a_lo, feat_a = get_encoded(a_fid, a_sig, a_clean)
+                img_b_lo, feat_b = get_encoded(b_fid, b_sig, b_clean)
                 aiq.start_async(
-                    [f0_clean, f1_clean, img0_lo, img1_lo, feat0, feat1, ts_arr, m0_gpu, m1_gpu],
+                    [a_clean, b_clean, img_a_lo, img_b_lo, feat_a, feat_b, ts_arr, ma_gpu, mb_gpu],
                     userdata=(
                         seq,
+                        fid0,
                         f0,
+                        fid1,
                         f1,
                         frac,
                         f0_clean,
                         f1_clean,
                         m0_gpu,
                         m1_gpu,
-                        comp_m0,
-                        comp_m1,
-                        img0_lo,
-                        img1_lo,
-                        feat0,
-                        feat1,
+                        prep0,
+                        prep1,
+                        same_sub,
+                        img_a_lo,
+                        img_b_lo,
+                        feat_a,
+                        feat_b,
                         ts_arr,
                     ),
                 )
             else:
                 aiq.start_async(
-                    [f0_clean, f1_clean, ts_arr, m0_gpu, m1_gpu],
+                    [a_clean, b_clean, ts_arr, ma_gpu, mb_gpu],
                     userdata=(
                         seq,
+                        fid0,
                         f0,
+                        fid1,
                         f1,
                         frac,
                         f0_clean,
                         f1_clean,
                         m0_gpu,
                         m1_gpu,
-                        comp_m0,
-                        comp_m1,
+                        prep0,
+                        prep1,
+                        same_sub,
                         ts_arr,
                     ),
                 )
             return True
 
         eof_reached = False
-        pushed_back: Optional[Tuple[int, np.ndarray]] = None
+        lookahead: "Deque[Tuple[int, np.ndarray]]" = deque()
         src_idx_cursor = 0
         raw_fid_counter = 0
 
         def pull_raw() -> Optional[Tuple[int, np.ndarray]]:
-            nonlocal eof_reached, pushed_back, raw_fid_counter
-            if pushed_back is not None:
-                f = pushed_back
-                pushed_back = None
-                return f
+            nonlocal eof_reached, raw_fid_counter
+            if lookahead:
+                return lookahead.popleft()
             if eof_reached:
                 return None
             while check_alive():
@@ -888,7 +1059,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             return None
 
         def next_span():
-            nonlocal src_idx_cursor, pushed_back
+            nonlocal src_idx_cursor
             item0 = pull_raw()
             if item0 is None:
                 return None
@@ -901,12 +1072,22 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 if item_n is None:
                     return (s_start, src_idx_cursor, fid0, f0, -1, None, False)
                 fid_n, fn = item_n
-                mean_d, hot, _ = pair_metrics(f0, fn)
+                mean_d, hot, hot25 = pair_metrics(f0, fn)
                 if mean_d < DUP_MEAN_THRESH and hot < DUP_HOT_THRESH:
                     src_idx_cursor += 1
                     span_len += 1
                 else:
-                    pushed_back = item_n
+                    # 6-gate monotonic fade-on-2s dedup: strictly span_len==1 -> 2, NEVER is_hold!
+                    if span_len == 1 and DUP_MEAN_THRESH <= mean_d < 0.016 and hot25 < 0.002:
+                        item2 = pull_raw()
+                        if item2 is not None:
+                            fid2, f2 = item2
+                            m12, _, h25_12 = pair_metrics(fn, f2)
+                            lookahead.appendleft(item2)
+                            if is_monotonic_fade_dup(f0, fn, f2, mean_d, hot25, m12, h25_12):
+                                src_idx_cursor += 1
+                                return (s_start, src_idx_cursor, fid0, f0, fid2, f2, False)
+                    lookahead.appendleft(item_n)
                     return (s_start, src_idx_cursor, fid0, f0, fid_n, fn, False)
             return (s_start, src_idx_cursor, fid0, f0, -1, None, True)
 
@@ -916,6 +1097,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         last_status_t = t_loop_start
         dst_fps_float = float(dst_fps)
         speed_est = SpeedEstimator(t_loop_start, dst_fps_float)
+        last_steady_speed = 0.0
+        last_safe_speed = 0.0
+        last_speed_ready = False
 
         while check_alive():
             span = next_span()
@@ -926,7 +1110,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             is_cut = False
             if not is_hold and f_next is not None:
                 c_mean, _, c_hot25 = pair_metrics(f_cur, f_next)
-                is_cut = (c_mean > CUT_MEAN_THRESH) or (c_hot25 > CUT_HOT25_THRESH)
+                is_cut = is_scene_cut(f_cur, f_next, c_mean, c_hot25)
                 if is_cut:
                     with stats_lock:
                         stats["cut_spans"] += 1
@@ -942,9 +1126,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     with stats_lock:
                         stats["cut_bypasses"] += 1
                     ok = emit_copy(f_cur if frac < 0.5 else f_next)
-                elif frac < 0.02:
+                elif frac < 0.05:
                     ok = emit_copy(f_cur)
-                elif frac > 0.98:
+                elif frac > 0.95:
                     ok = emit_copy(f_next)
                 else:
                     with stats_lock:
@@ -961,13 +1145,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         hf = stats["heavy_frames"]
                         sg = stats["sub_guards"]
                         rf = stats["rife_frames"]
-                    steady_speed, speed_ready = speed_est.update(now, vid_sec, rf)
+                    steady_speed, safe_speed, speed_ready = speed_est.update(now, vid_sec, rf)
+                    last_steady_speed, last_safe_speed, last_speed_ready = (
+                        steady_speed,
+                        safe_speed,
+                        speed_ready,
+                    )
                     write_status_file(
                         status_file,
                         {
                             "res": f"{out_w}×{out_h}",
                             "fps_label": f"{target_int}fps",
                             "speed": steady_speed,
+                            "speed_safe": safe_speed,
                             "speed_ready": speed_ready,
                             "rendered_sec": round(vid_sec, 1),
                             "remaining_sec": round(remaining_sec, 1),
@@ -975,9 +1165,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                             "min_buf": min_buf,
                             "max_buf": max_buf,
                             "max_wait": max_wait,
-                            "hybrid": heavy_req is not None,
+                            "hybrid": hybrid_active,
+                            "tier1": "heavy" if tier1_is_heavy else "lite",
                             "heavy_frames": hf,
                             "sub_guards": sg,
+                            "eof": False,
                         },
                     )
                     last_status_t = now
@@ -989,6 +1181,30 @@ def run_pipeline(args: argparse.Namespace) -> int:
             flush_ready_locked()
         enc_q.put(None)
         enc_thread.join(timeout=5.0)
+        with stats_lock:
+            hf_eof = stats["heavy_frames"]
+            sg_eof = stats["sub_guards"]
+        write_status_file(
+            status_file,
+            {
+                "res": f"{out_w}×{out_h}",
+                "fps_label": f"{target_int}fps",
+                "speed": last_steady_speed,
+                "speed_safe": last_safe_speed,
+                "speed_ready": last_speed_ready,
+                "rendered_sec": round(out_m / dst_fps_float, 1),
+                "remaining_sec": round(remaining_sec, 1),
+                "explicit_buf": explicit_buf,
+                "min_buf": min_buf,
+                "max_buf": max_buf,
+                "max_wait": max_wait,
+                "hybrid": hybrid_active,
+                "tier1": "heavy" if tier1_is_heavy else "lite",
+                "heavy_frames": hf_eof,
+                "sub_guards": sg_eof,
+                "eof": True,
+            },
+        )
         if not stop_event.is_set():
             enc_proc.wait(timeout=30.0)
         t_loop_end = time.monotonic()
@@ -1011,7 +1227,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "steady_rt": round(vid_sec / loop_s, 2),
                 "wall_rt": round(vid_sec / wall_s, 2),
                 "use_split_encode": use_split_encode,
-                "heavy_enabled": heavy_req is not None,
+                "tier1_model": "heavy" if tier1_is_heavy else "lite",
+                "heavy_enabled": hybrid_active,
                 "sub_guard_enabled": not args.no_sub_guard,
                 **st_snap,
             }

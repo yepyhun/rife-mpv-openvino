@@ -744,7 +744,7 @@ def main() -> int:
     guard_gpu_ms = (time.perf_counter() - t_gpu0) * 1000.0
 
     t_comp0 = time.perf_counter()
-    composite_verified_sub_inplace(after_u8, f1_u8, comp_m1, sub_y0, sub_y1, sub_x0, sub_x1)
+    composite_verified_sub_inplace(after_u8, f0_u8, f1_u8, 0.5, comp_m0, comp_m1, True)
     comp_ms = (time.perf_counter() - t_comp0) * 1000.0
 
     # Background-only PSNR strictly outside the rendered subtitle glyphs

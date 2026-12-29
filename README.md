@@ -29,30 +29,31 @@ Real-time RIFE v4.25 anime frame interpolation for `mpv` on Intel Arc / OpenVINO
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ Anime Cadence Analyzer (0.30 ms strided diff)                       │
-  │   ├─ on-2s / on-3s duplicate deduplication & held-shot copy bypass  │
-  │   └─ scene-cut / discontinuous-jump bypass (mean > 0.072 | hot >22%)│
+  │ Anime Cadence Analyzer (0.12 ms strided diff + <0.06 ms amortized)  │
+  │   ├─ on-2s / on-3s duplicate dedup & 6-gate monotonic fade-on-2s    │
+  │   └─ 2-stage flash-proof scene-cut bypass (affine gain + 10x16 NCC) │
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ 3-Stage Hardsub Protection (CPU ROI + GPU Formula B)                │
-  │   1. Temporal-verified 2-line outlined-text detector (IoU >= 0.45)  │
-  │   2. Quarter-res vertical-linear clean-flow inpainting (M_inpaint)  │
-  │   3. OpenVINO GPU Formula B mask-warp disocclusion blend            │
-  │   4. Outline-hugging glyph composite (M_comp, 3x3 feathered edge)   │
+  │ Full-Res Subpixel Alpha-Matte Hardsub Engine + GPU Formula B        │
+  │   1. Temporal-verified 2-line detector + full-res punctuation/dash  │
+  │   2. Phase-exact half-res sparse 4-dir IDW + 4-pass Jacobi plate    │
+  │   3. Branch-validity-gated OpenVINO GPU Formula B disocclusion      │
+  │   4. Verbatim glyph core + 2-frame stabilized luma alpha-matte rim  │
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
   │ OpenVINO GPU FP16 Hybrid Engine (Intel Arc Xe2)                     │
-  │   ├─ Tier 1: Split & cached /encode (LRU) + 0.5x flow + err_tiles   │
-  │   └─ Post-check thread (Weber-normalized 64x64 err_tiles, all rows):│
-  │        • blend > 0.19 or (warp > 0.58 & blend > 0.05) ──► original  │
-  │        • blend > 0.135 or (warp > 0.42 & blend > 0.04) ──► heavy GPU│
+  │   ├─ Split & cached /encode (LRU) + 0.5x flow + time-symmetric swap │
+  │   │    • <=720p: split rife_v4.25_heavy directly as Tier 1 (64-pad) │
+  │   │    • >720p:  split rife_v4.25_lite Tier 1 + split heavy Tier 2  │
+  │   └─ Post-check thread (4-ch 16x16->max GPU err_tiles, all rows):   │
+  │        blend_err, warp_err (0.12 Weber), kin_err, disp_px           │
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ FFmpeg hevc_vaapi (QP 21, zero-B-frame) + audio/sub mux ──► mpv     │
-  │   • RAM-only /tmp demuxer cache (zero SSD wear, full seekback)      │
+  │ FFmpeg hevc_vaapi (QP 15, BT.709, zero-B) + audio/sub mux ──► mpv   │
+  │   • RAM-only /tmp demuxer cache + persistent zero-stutter rebuffer  │
   │   • Lightweight CAS-scaled.glsl + spline36 presentation on Wayland  │
   └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -60,35 +61,40 @@ Real-time RIFE v4.25 anime frame interpolation for `mpv` on Intel Arc / OpenVINO
 ### 1. Single-Connection Streaming, VAAPI I/O, Adaptive Pre-Buffer, and Zero SSD Wear
 Direct HTTP MP4/WebM URLs are streamed over a single FFmpeg VAAPI process that splits decoded RGB video frames and lossless copied audio/subtitle packets to separate pipes. An in-memory Python relay feeds audio and soft subtitles into the `hevc_vaapi` muxer without opening a second HTTP connection or blocking video flow. `mpv` buffers the resulting Matroska stream exclusively in `/tmp` (tmpfs) with zero SSD writes and full cleanup on exit.
 
-During initial buffering, a steady-state speed estimator feeds live render speed to `rife-hud.lua`, which dynamically adjusts `cache-pause-wait`:
-- **Fast AC / >1.05× real-time:** settles to `min_buf` (`20 s` at 40 fps, `10 s` at 30 fps) for fast startup.
-- **Slower battery / thermal-throttled (<1.05×):** scales target buffer to `ceil(remaining_sec * (1 - speed) + 15)`, capped by both `--max-buffer` (default `240 s` video) and `--max-wait` (default `240 s` wall-clock), displaying live `ETA` on OSD.
-- **Override at any time:** press `Space` during pre-buffer to start playback immediately (normal `Space` pause/resume is restored automatically), or pass `--buffer-secs N` for a fixed buffer.
+During initial buffering and throughout playback, an asymmetric steady-state speed estimator (`speed` + dip-sensitive `speed_safe` + `eof` sentinel) feeds live telemetry to `rife-hud.lua`, which manages `cache-pause-wait` continuously with zero cliff discontinuities:
+- **Fast AC / `>=1.25×` real-time:** settles to `min_buf` (`20 s` at 40 fps, `14 s` at 30 fps) for fast startup.
+- **Borderline (`1.00×–1.25×`):** linearly ramps from `min_buf` up to a `35 s` safety knee (`30 s` on mid-playback rebuffers) to absorb GPU load dips without stalling.
+- **Slower battery / shared-GPU (`<1.00×`):** scales target buffer to `ceil(rem_play * (1 - speed_safe) + knee)` using live remaining playback time (`remaining_sec - time-pos`), capped by `--max-buffer` (default `240 s`) and `--max-wait` (default `240 s`), displaying live `ETA` on OSD.
+- **Persistent mid-playback rebuffer:** stays armed after startup (proactively updating `cache-pause-wait` and escalating margin after repeated underruns), cleanly releases `cache-pause-wait = 0` at `eof`, and binds `Space` for immediate start/resume *only* while paused for cache. Pass `--buffer-secs N` to lock a fixed initial buffer.
 
-### 2. Split & Cached `/encode` and Exact 0.5× Flow Scaling
-In anime animated on-2s or on-3s, each unique 24p drawing is referenced across multiple consecutive interpolated timestamps (`t = 0.3, 0.6, 0.9`, etc.) and again as `img0` on the next span. Optical flow runs at exact `0.5×` aspect-preserving resolution (`960×540` for 1080p, `640×360` for 720p — ~2.9× faster at 720p while warping native full-resolution frames). At model-build time, `rife-anime-play` splits `rife_v4.25_lite.onnx` at `/encode/cnn3/ConvTranspose` into two OpenVINO graphs:
-- **Encoder graph (`LATENCY`, FP16):** computes padded low-res image + 4-channel feature map once per unique frame and stores them in an 8-entry LRU cache.
-- **Flow + Warp + Telemetry graph (`THROUGHPUT`, FP16, 4-stream `AsyncInferQueue`):** consumes the cached FP16 feature maps directly, eliminating redundant `/encode` passes across multi-frame spans.
+### 2. Split & Cached `/encode` (`lite` & `heavy`), Exact 0.5× Flow Scaling, and Time-Symmetric Swap
+In anime animated on-2s or on-3s, each unique 24p drawing is referenced across multiple consecutive interpolated timestamps (`t = 0.3, 0.6, 0.9`, etc.) and again as `img0` on the next span. Optical flow runs at exact `0.5×` aspect-preserving resolution (`960×540` for 1080p, `640×360` for 720p) while warping native full-resolution frames. Both `rife_v4.25_lite.onnx` (128-px aligned) and `rife_v4.25_heavy.onnx` (64-px aligned, XMX-friendly `[192, 128, 96, 64, 32]` channels) are split at `/encode/cnn3/ConvTranspose` into two OpenVINO graphs:
+- **Encoder graph (`LATENCY`, FP16):** computes padded low-res image + 4-channel feature map once per unique frame and stores them in an LRU cache.
+- **Flow + Warp + Telemetry graph (`THROUGHPUT`, FP16, 4-stream `AsyncInferQueue`):** consumes the cached FP16 feature maps directly. On `<=720p` sources, split-`/encode` `rife_v4.25_heavy` runs directly as Tier 1 (eliminating moderate background/wall drag with ~2.8 ms delta vs. `lite`); on `>720p` sources, split `lite` runs as Tier 1 with split `heavy` as a ~3.5× faster Tier-2 fallback.
+- **Time-symmetric input swap (`frac > 0.5`):** swaps `(img0, img1)` and evaluates `1 - frac` at zero extra GPU cost, keeping RIFE v4.25 inside its cleaner `[0, 0.5]` regime and reducing residual static-wall drift on late-span timestamps by 2.4–3.5×.
 
-### 3. Per-Pixel Weber-Normalized, All-Row Subtitle-Clean GPU 64×64 `err_tiles` Routing
-Rather than downloading full-resolution warp buffers to CPU for quality checks, the Tier-1 OpenVINO graph computes FP16-safe per-pixel Weber-normalized warp error directly on GPU (`raw_diff * (1 - wm0) * (1 - wm1) / max(0.25, mean_c(max(w0, w1)))`), excluding both disocclusion seams and inpainted subtitle interiors, then pools `(blend_err, warp_err)` via two `8×8` average-pool stages into a 4 KB FP32 tile grid (`[1, 2, 17, 30]` at 1080p). A dedicated post-check thread evaluates **all tile rows** without stalling the `AsyncInferQueue`:
-- `max_blend > 0.19` or any tile with `(warp > 0.58 and blend > 0.05)`: extreme local disocclusion/smear (including dark scenes and lower-frame limbs behind subtitles) — bypasses interpolation and emits the nearest crisp original frame.
-- `max_blend > 0.135` or any tile with `(warp > 0.42 and blend > 0.04)`: moderate occlusion (e.g., fast hands or hair) — re-renders that frame on GPU with Tier-2 `rife_v4.25_heavy.onnx`.
+### 3. 4-Channel Dark-OLED Weber + Kinematic GPU `err_tiles` Routing
+Rather than downloading full-resolution warp buffers to CPU for quality checks, the Tier-1 OpenVINO graph computes a 4-channel per-64×64-tile telemetry tensor (`[1, 4, tile_h, tile_w]` FP32, `16×16 avg_pool → 4×4 max_pool`, ~0.26 ms @ 720p / ~0.74 ms @ 1080p) directly on GPU:
+- `ch0 = blend_err`, `ch1 = warp_err`: dark-OLED Weber normalization (`max(0, |w0 - w1| - 0.010) / max(0.12, lmax)`) excluding subtitle disocclusions.
+- `ch2 = kin_err`: blend-weighted, 100% pan-invariant kinematic flow disagreement `||(1 - t)*f0 + t*f1||` in native output pixels (zero on clean static backgrounds and clean camera pans; spikes on occlusion tears and wall drag).
+- `ch3 = disp_px`: blend-weighted implied local pixel displacement `||f1 - f0||` in native output pixels.
 
-### 4. Hardsub Protection and GPU Formula B Disocclusion Un-Ghosting
-1. **Stage A — Zero-False-Positive Detector:** Scans the lower ROI (`y = 70%..99%`) with a `0.03 ms` quarter-res early exit, filters out large bright surfaces (sky, clothing, snow) via morphological erosion, requires double-sided horizontal or vertical dark outline bracketing around thin white strokes, enforces horizontal text-run structure, and verifies pairwise temporal stability across `(f0, f1)` (`IoU >= 0.45` or overlap `>= 0.60`).
-2. **Stage B — Quarter-Res Vertical-Linear Clean-Flow Inpainting:** Builds an inpainting mask `M_inpaint` covering glyphs, outlines, and drop shadows, marks only strictly unmasked `2×2` quarter-res cells as valid (preventing outline color bleed), and fills masked spans via vertical linear interpolation with a 1-pass `[0.25, 0.5, 0.25]` horizontal smooth. Feeding `(f0_clean, f1_clean)` to RIFE recovers uncorrupted optical flow behind the static text.
-3. **Stage C — Branchless FP16-Safe GPU Formula B Disocclusion Blend:** Even with clean optical flow, pixels warped from behind the subtitle footprint in one source frame (`wm0` or `wm1`) still contain inpainted fill while the other source frame holds the true unoccluded background. The OpenVINO graph warps both half-res subtitle masks (`m0`, `m1`) using the exact same normalized optical flow grid to obtain `wm0, wm1 ∈ [0, 1]` and computes the effective blend mask without branches or division-by-zero risks in FP16:
+A dedicated post-check thread evaluates **all tile rows** with kinematic gating (so bright sparkles, pans, and smooth fades never false-trigger), bypassing extreme local discontinuities (e.g., off-screen limb teleports or 150 px drops) to the nearest crisp original frame and routing moderate 1080p occlusions to split Tier-2 `heavy`.
+
+### 4. Full-Res Subpixel Alpha-Matte Hardsub Protection and Branch-Gated GPU Formula B
+1. **Stage A — Zero-False-Positive Detector + Full-Res Punctuation Recovery:** Scans the lower ROI (`y = 70%..99%`) with a `0.03 ms` quarter-res early exit, filters out large bright surfaces via morphological erosion, verifies pairwise temporal overlap (`same_sub`), and refines white glyph cores at native resolution via geodesic dilation plus thin punctuation/em-dash (`—`) recovery.
+2. **Stage B — Phase-Exact Clean Plate:** Extracts a thickness-adaptive full-res outline + drop-shadow shell, requires all 4 subpixels of a half-res anchor cell to lie cleanly outside the outline (zero outline bleed into bright fades), fills masked pixels via sparse 4-directional `1/d²` IDW + 4-pass Jacobi diffusion, and writes strictly inside the full-res outline + AA rim (zero leftover dark stencil caps).
+3. **Stage C — Branch-Validity-Gated GPU Formula B Disocclusion Blend:** Warps both half-res subtitle masks (`m0`, `m1`) using the exact same optical flow grid to obtain `wm0, wm1 ∈ [0, 1]` and gates each disocclusion push by branch validity (`v0 = clamp((mask - 0.05) * 6.67, 0, 1)`, `v1 = clamp((1 - mask - 0.05) * 6.67, 0, 1)`), preventing Formula B from selecting unconstrained near-zero-weight flow branches at small `t`:
 
 ```text
 mask_eff = mask_src
-         + (1 - mask_src) * wm1 * (1 - wm0)
-         - mask_src       * wm0 * (1 - wm1)
+         + (1 - mask_src) * wm1 * (1 - wm0) * v0
+         - mask_src       * wm0 * (1 - wm1) * v1
 
 out = w0 * mask_eff + w1 * (1 - mask_eff)
 ```
 
-When `wm1 = 1` and `wm0 = 0`, `mask_eff` shifts smoothly to `1.0` (selecting the true unoccluded background from `w0`); when `wm0 = 1` and `wm1 = 0`, `mask_eff` shifts to `0.0` (selecting `w1`); outside the subtitle footprint (`wm0 = wm1 = 0`), `mask_eff = mask_src` identically. Finally, Stage D restores untouched crisp subtitle glyphs from the nearest source frame using an outline-hugging composite mask (`M_comp`) with a `3×3` feathered edge.
+4. **Stage D — Two-Frame Stabilized Scalar-Luma Alpha Matte:** Copies white glyph cores + inner solid outline verbatim from the nearest source frame, and solves the exact scalar BT.601 luma alpha matte `α = (Y_B - Y_I - 2) / max(Y_B - Y_ol - 2, 8)` along the outer outline + anti-aliased drop-shadow rim, stabilized via observability-gated temporal minimum across `(f0, f1)` when `same_sub` holds. This eliminates Copy↔RIFE outline strobing on bright glowing backgrounds while letting moving hair/cloth glide cleanly underneath.
 
 ---
 
