@@ -80,6 +80,40 @@ from .subtitle import (
 )
 
 
+_MKV_CLUSTER_ID = b"\x1f\x43\xb6\x75"
+_ENCODER_ERROR_LOG = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
+    "rife-openvino",
+    "last-encoder-error.log",
+)
+
+
+def _save_encoder_error_log(
+    enc_argv: List[str], returncode: Optional[int], stderr_lines: Deque[str], detail: str = ""
+) -> str:
+    """Persist bounded encoder stderr + diagnostics for post-mortem debugging."""
+    body_lines = [
+        f"timestamp={time.strftime('%Y-%m-%dT%H:%M:%S%z')}",
+        f"returncode={returncode}",
+        f"argv={' '.join(enc_argv)}",
+    ]
+    if detail:
+        body_lines.append(f"detail={detail}")
+    if stderr_lines:
+        body_lines.append("--- stderr ---")
+        body_lines.extend(stderr_lines)
+    content = "\n".join(body_lines) + "\n"
+    try:
+        os.makedirs(os.path.dirname(_ENCODER_ERROR_LOG), exist_ok=True)
+        tmp = _ENCODER_ERROR_LOG + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, _ENCODER_ERROR_LOG)
+    except Exception:
+        pass
+    return _ENCODER_ERROR_LOG
+
+
 class SpeedEstimator:
     """Steady-state render speed estimator immune to startup JIT stalls and held title cards.
 
@@ -197,8 +231,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
     enc_proc: Optional[subprocess.Popen] = None
     mpv_proc: Optional[subprocess.Popen] = None
     open_fds: List[int] = []
+    handoff_ready = False
+    user_signal = False
 
     def on_signal(_signum, _frame):
+        nonlocal user_signal
+        user_signal = True
         stop_event.set()
 
     signal.signal(signal.SIGTERM, on_signal)
@@ -488,22 +526,46 @@ def run_pipeline(args: argparse.Namespace) -> int:
             enc_argv.extend(["-map", "0:v:0"])
 
         cspace = "bt709" if out_h >= 720 else "smpte170m"
+        setparams = f"setparams=colorspace={cspace}:color_primaries={cspace}:color_trc={cspace}"
         if use_vaapi:
             enc_argv.extend([
                 "-vaapi_device", VAAPI_DEV,
-                "-vf", f"scale=out_color_matrix={cspace},format=nv12,hwupload",
+                "-vf", f"scale=out_color_matrix={cspace},{setparams},format=nv12,hwupload",
                 "-c:v", "hevc_vaapi", "-qp", "15", "-g", str(target_int * 2), "-bf", "0",
                 "-color_primaries", cspace, "-color_trc", cspace, "-colorspace", cspace,
             ])
         else:
             enc_argv.extend([
-                "-vf", f"scale=out_color_matrix={cspace},format=yuv420p",
+                "-vf", f"scale=out_color_matrix={cspace},{setparams},format=yuv420p",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", str(target_int * 2), "-bf", "0",
                 "-color_primaries", cspace, "-color_trc", cspace, "-colorspace", cspace,
             ])
         if has_aux:
             enc_argv.extend(["-c:a", "copy", "-c:s", "copy", "-shortest"])
         enc_argv.extend(["-f", "matroska"])
+
+        enc_stderr_ring: Deque[str] = deque(maxlen=64)
+        enc_stderr_lock = threading.Lock()
+        enc_stderr_thread: Optional[threading.Thread] = None
+        mpv_closed_event = threading.Event()
+        enc_bytes_out = 0
+        enc_relay_thread: Optional[threading.Thread] = None
+        relay_init_done = threading.Event()
+
+        def _drain_enc_stderr(pipe: Any) -> None:
+            try:
+                for raw_line in iter(pipe.readline, b""):
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if line:
+                        with enc_stderr_lock:
+                            enc_stderr_ring.append(line[:512])
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
         if args.headless_out:
             enc_argv.append(args.headless_out)
@@ -514,15 +576,25 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 stderr=subprocess.PIPE,
                 pass_fds=tuple(enc_pass_fds),
             )
+            enc_stderr_thread = threading.Thread(
+                target=_drain_enc_stderr, args=(enc_proc.stderr,), daemon=True
+            )
+            enc_stderr_thread.start()
+            relay_init_done.set()
         else:
             enc_argv.append("pipe:1")
             enc_proc = subprocess.Popen(
                 enc_argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 pass_fds=tuple(enc_pass_fds),
             )
+            enc_stderr_thread = threading.Thread(
+                target=_drain_enc_stderr, args=(enc_proc.stderr,), daemon=True
+            )
+            enc_stderr_thread.start()
+
             mpv_argv = [
                 MPV_BIN,
                 "--force-window=immediate",
@@ -566,29 +638,120 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 f"--script-opts-append=shader_menu-rife_meta={source_meta_file}",
                 "-",
             ])
-            mpv_proc = subprocess.Popen(
-                mpv_argv,
-                stdin=enc_proc.stdout,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            enc_proc.stdout.close()
-            write_handoff(args.handoff_file, "ready")
-            if args.replace_pid and args.replace_pid > 1 and args.replace_pid != os.getpid():
-                old_pid = int(args.replace_pid)
-                new_mpv = mpv_proc
 
-                def _close_replaced_mpv() -> None:
-                    # Wait briefly so the new mpv surface maps on top before closing the old window
-                    time.sleep(0.45)
-                    if new_mpv.poll() is not None:
-                        return
+            def _enc_to_mpv_relay() -> None:
+                nonlocal mpv_proc, handoff_ready, enc_bytes_out
+                init_buf = bytearray()
+                stdout = enc_proc.stdout
+
+                def _spawn_mpv_and_handoff(initial_data: bytes) -> bool:
+                    nonlocal mpv_proc, handoff_ready
+                    if enc_proc.poll() not in (None, 0):
+                        stop_event.set()
+                        return False
+                    proc = subprocess.Popen(
+                        mpv_argv,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    mpv_proc = proc
                     try:
-                        os.kill(old_pid, signal.SIGTERM)
-                    except (ProcessLookupError, PermissionError):
-                        pass
+                        proc.stdin.write(initial_data)
+                        proc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        stop_event.set()
+                        return False
+                    if proc.poll() is not None or enc_proc.poll() not in (None, 0):
+                        stop_event.set()
+                        return False
+                    handoff_ready = True
+                    write_handoff(args.handoff_file, "ready")
+                    if args.replace_pid and args.replace_pid > 1 and args.replace_pid != os.getpid():
+                        old_pid = int(args.replace_pid)
+                        new_mpv = proc
 
-                threading.Thread(target=_close_replaced_mpv, daemon=True).start()
+                        def _close_replaced_mpv() -> None:
+                            # Wait briefly so the new mpv surface maps on top before closing the old window
+                            time.sleep(0.45)
+                            if new_mpv.poll() is not None or enc_proc.poll() not in (None, 0):
+                                return
+                            try:
+                                os.kill(old_pid, signal.SIGTERM)
+                            except (ProcessLookupError, PermissionError):
+                                pass
+
+                        threading.Thread(target=_close_replaced_mpv, daemon=True).start()
+                    return True
+
+                try:
+                    # Phase 1: Confirm encoder stays alive and produces Matroska header + first Cluster
+                    while not stop_event.is_set():
+                        chunk = stdout.read1(65536)
+                        if not chunk:
+                            break
+                        init_buf.extend(chunk)
+                        enc_bytes_out += len(chunk)
+                        cluster_pos = init_buf.find(_MKV_CLUSTER_ID)
+                        has_payload = (
+                            (cluster_pos >= 0 and len(init_buf) > cluster_pos + 16)
+                            or len(init_buf) >= 16384
+                        )
+                        if has_payload:
+                            if not _spawn_mpv_and_handoff(bytes(init_buf)):
+                                return
+                            init_buf.clear()
+                            relay_init_done.set()
+                            break
+
+                    if mpv_proc is None:
+                        if not stop_event.is_set() and len(init_buf) > 512 and _MKV_CLUSTER_ID in init_buf:
+                            try:
+                                rc = enc_proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                rc = enc_proc.poll()
+                            if rc == 0:
+                                _spawn_mpv_and_handoff(bytes(init_buf))
+                                init_buf.clear()
+                        relay_init_done.set()
+                        if mpv_proc is None:
+                            stop_event.set()
+                            return
+                        try:
+                            mpv_proc.stdin.close()
+                        except Exception:
+                            pass
+                        return
+
+                    # Phase 2: Stream remaining MKV bytes to mpv
+                    mpv_stdin = mpv_proc.stdin
+                    while not stop_event.is_set():
+                        chunk = stdout.read1(65536)
+                        if not chunk:
+                            break
+                        enc_bytes_out += len(chunk)
+                        try:
+                            mpv_stdin.write(chunk)
+                        except (BrokenPipeError, OSError):
+                            mpv_closed_event.set()
+                            stop_event.set()
+                            break
+                except OSError:
+                    stop_event.set()
+                finally:
+                    relay_init_done.set()
+                    try:
+                        stdout.close()
+                    except Exception:
+                        pass
+                    if mpv_proc is not None and mpv_proc.stdin is not None:
+                        try:
+                            mpv_proc.stdin.close()
+                        except Exception:
+                            pass
+
+            enc_relay_thread = threading.Thread(target=_enc_to_mpv_relay, daemon=True)
+            enc_relay_thread.start()
 
         if has_aux:
             safe_close_fd(aud_enc_r)
@@ -732,6 +895,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                                 break
                             except queue.Full:
                                 if mpv_proc is not None and mpv_proc.poll() is not None:
+                                    mpv_closed_event.set()
                                     stop_event.set()
                                     break
                     finally:
@@ -911,6 +1075,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             if stop_event.is_set():
                 return False
             if mpv_proc is not None and mpv_proc.poll() is not None:
+                mpv_closed_event.set()
                 stop_event.set()
                 return False
             if enc_proc.poll() is not None:
@@ -1205,11 +1370,28 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "eof": True,
             },
         )
+        enc_rc: Optional[int] = None
         if not stop_event.is_set():
-            enc_proc.wait(timeout=30.0)
+            enc_rc = enc_proc.wait(timeout=30.0)
+        else:
+            try:
+                enc_rc = enc_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                enc_rc = enc_proc.poll()
+        if enc_stderr_thread is not None:
+            enc_stderr_thread.join(timeout=2.0)
+        relay_init_done.wait(timeout=10.0)
         t_loop_end = time.monotonic()
 
+        with enc_stderr_lock:
+            stderr_snapshot = deque(enc_stderr_ring)
+
         if args.headless_out:
+            out_bytes = (
+                os.path.getsize(args.headless_out)
+                if os.path.isfile(args.headless_out)
+                else 0
+            )
             vid_sec = out_m / dst_fps_float
             compile_s = t_compile_done - t_pipeline_start
             loop_s = max(0.001, t_loop_end - t_loop_start)
@@ -1220,6 +1402,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "target_fps": target_int,
                 "device": device,
                 "out_frames": out_m,
+                "out_bytes": out_bytes,
+                "enc_rc": enc_rc,
                 "vid_sec": round(vid_sec, 3),
                 "compile_s": round(compile_s, 3),
                 "loop_s": round(loop_s, 3),
@@ -1233,6 +1417,41 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 **st_snap,
             }
             sys.stderr.write("RIFE_HEADLESS_STATS=" + json.dumps(summary) + "\n")
+            if not user_signal and (enc_rc != 0 or out_bytes <= 512):
+                log_path = _save_encoder_error_log(
+                    enc_argv, enc_rc, stderr_snapshot, detail=f"headless_out_bytes={out_bytes}"
+                )
+                last_err = stderr_snapshot[-1] if stderr_snapshot else "no stderr output"
+                sys.stderr.write(
+                    f"Encoder failed (rc={enc_rc}, bytes={out_bytes}): {last_err} (log: {log_path})\n"
+                )
+                return enc_rc if (enc_rc is not None and enc_rc != 0) else 1
+        else:
+            mpv_exited_after_ready = (
+                handoff_ready
+                and mpv_proc is not None
+                and mpv_proc.poll() is not None
+            )
+            enc_failed = (
+                not user_signal
+                and not mpv_closed_event.is_set()
+                and not mpv_exited_after_ready
+                and (enc_rc not in (None, 0) or not handoff_ready)
+            )
+            if enc_failed:
+                log_path = _save_encoder_error_log(
+                    enc_argv,
+                    enc_rc,
+                    stderr_snapshot,
+                    detail=f"enc_bytes_out={enc_bytes_out}, handoff_ready={handoff_ready}",
+                )
+                last_err = stderr_snapshot[-1] if stderr_snapshot else "encoder terminated unexpectedly"
+                reason = f"Encoder failed (exit {enc_rc}): {last_err}"[:180]
+                if not handoff_ready:
+                    write_handoff(args.handoff_file, "error", reason)
+                notify("AI RIFE — Encoder Error", f"{display_title}\n{reason}\nLog: {log_path}", nid)
+                sys.stderr.write(f"{reason} (log: {log_path})\n")
+                return enc_rc if (enc_rc is not None and enc_rc != 0) else 1
 
         if mpv_proc is not None:
             while mpv_proc.poll() is None and not stop_event.is_set():
@@ -1240,7 +1459,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
         return 0
     except Exception as exc:
-        if mpv_proc is None:
+        if not handoff_ready:
             write_handoff(args.handoff_file, "error", str(exc))
         raise
     finally:
