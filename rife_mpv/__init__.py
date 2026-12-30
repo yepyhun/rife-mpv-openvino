@@ -1,3 +1,3 @@
 """Native-resolution OpenVINO GPU (FP16) RIFE 2.1 Hybrid Engine for mpv."""
 
-__version__ = "1.2.2"
+__version__ = "1.3.0"

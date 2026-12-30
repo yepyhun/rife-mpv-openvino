@@ -28,6 +28,7 @@ from .config import (
     DUP_MEAN_THRESH,
     ENCODE_CACHE_MAX,
     FFMPEG_BIN,
+    FFPROBE_BIN,
     HEAVY_MODEL_PATH,
     HUD_SCRIPT,
     MIN_TMP_FREE_BYTES,
@@ -81,11 +82,74 @@ from .subtitle import (
 
 
 _MKV_CLUSTER_ID = b"\x1f\x43\xb6\x75"
+_VAAPI_MAIN10_CACHE: Dict[str, bool] = {}
 _ENCODER_ERROR_LOG = os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
     "rife-openvino",
     "last-encoder-error.log",
 )
+
+
+def _probe_video_color(
+    path: str, referrer: Optional[str] = None, user_agent: Optional[str] = None
+) -> Tuple[str, str, str]:
+    """Probe primary video stream (color_space, color_range, pix_fmt) as lowercase strings."""
+    argv = [FFPROBE_BIN, "-v", "error"]
+    if is_http_url(path):
+        if referrer:
+            argv.extend(["-headers", f"Referer: {referrer}\r\n"])
+        if user_agent:
+            argv.extend(["-user_agent", user_agent])
+    argv.extend([
+        "-select_streams", "v:0",
+        "-show_entries", "stream=color_space,color_range,pix_fmt",
+        "-of", "json",
+        "--", path,
+    ])
+    try:
+        raw = subprocess.check_output(argv, stderr=subprocess.DEVNULL, text=True, timeout=10)
+        streams = json.loads(raw).get("streams") or []
+        if not streams:
+            return "", "", ""
+        st = streams[0]
+        return (
+            str(st.get("color_space") or "").strip().lower(),
+            str(st.get("color_range") or "").strip().lower(),
+            str(st.get("pix_fmt") or "").strip().lower(),
+        )
+    except Exception:
+        return "", "", ""
+
+
+def _vaapi_hevc_main10_supported(vaapi_dev: str) -> bool:
+    """Fast cached 1-frame VA-API probe for 10-bit p010 HEVC Main 10 hardware encoding."""
+    cached = _VAAPI_MAIN10_CACHE.get(vaapi_dev)
+    if cached is not None:
+        return cached
+    argv = [
+        FFMPEG_BIN, "-v", "error", "-nostdin",
+        "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.04",
+        "-vaapi_device", vaapi_dev,
+        "-vf", "format=p010,hwupload",
+        "-frames:v", "1",
+        "-c:v", "hevc_vaapi", "-profile:v", "main10", "-qp", "14",
+        "-f", "null", "-",
+    ]
+    supported = False
+    try:
+        res = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        supported = res.returncode == 0
+    except Exception:
+        supported = False
+    _VAAPI_MAIN10_CACHE[vaapi_dev] = supported
+    return supported
 
 
 def _save_encoder_error_log(
@@ -482,7 +546,35 @@ def run_pipeline(args: argparse.Namespace) -> int:
         else:
             dec_argv.extend(["-i", src_path])
 
-        dec_vf = f"scale={out_w}:{out_h}" if (out_w != src_w or out_h != src_h) else "null"
+        cspace = "bt709" if out_h >= 720 else "smpte170m"
+        src_cspace = str(meta.get("color_space") or "").strip().lower()
+        src_crange = str(meta.get("color_range") or "").strip().lower()
+        src_pix_fmt = str(meta.get("pix_fmt") or "").strip().lower()
+        if not src_pix_fmt:
+            src_cspace, src_crange, src_pix_fmt = _probe_video_color(
+                src_path, args.referrer, args.user_agent
+            )
+
+        is_rgb_src = any(tok in src_pix_fmt for tok in ("rgb", "bgr", "gbr"))
+        if is_rgb_src:
+            dec_vf = (
+                f"scale={out_w}:{out_h}:flags=accurate_rnd"
+                if (out_w != src_w or out_h != src_h)
+                else "null"
+            )
+        else:
+            dec_scale_opts: List[str] = []
+            if out_w != src_w or out_h != src_h:
+                dec_scale_opts.extend([f"w={out_w}", f"h={out_h}"])
+            if src_cspace in ("", "unknown", "reserved", "unspecified"):
+                dec_scale_opts.append(f"in_color_matrix={cspace}")
+            if src_crange in ("pc", "jpeg", "full") or src_pix_fmt.startswith("yuvj"):
+                dec_scale_opts.append("in_range=full")
+            else:
+                dec_scale_opts.append("in_range=tv")
+            dec_scale_opts.extend(["out_range=full", "flags=accurate_rnd+full_chroma_int"])
+            dec_vf = "scale=" + ":".join(dec_scale_opts)
+
         # Output 1: video frames -> stdout
         dec_argv.extend([
             "-map", "0:v:0",
@@ -525,20 +617,40 @@ def run_pipeline(args: argparse.Namespace) -> int:
         else:
             enc_argv.extend(["-map", "0:v:0"])
 
-        cspace = "bt709" if out_h >= 720 else "smpte170m"
-        setparams = f"setparams=colorspace={cspace}:color_primaries={cspace}:color_trc={cspace}"
+        setparams = (
+            f"setparams=colorspace={cspace}:color_primaries={cspace}:color_trc={cspace}:range=tv"
+        )
+        enc_scale = (
+            f"scale=in_range=full:out_range=tv:out_color_matrix={cspace}:"
+            f"flags=accurate_rnd+full_chroma_int"
+        )
+        use_vaapi_main10 = use_vaapi and _vaapi_hevc_main10_supported(VAAPI_DEV)
         if use_vaapi:
-            enc_argv.extend([
-                "-vaapi_device", VAAPI_DEV,
-                "-vf", f"scale=out_color_matrix={cspace},{setparams},format=nv12,hwupload",
-                "-c:v", "hevc_vaapi", "-qp", "15", "-g", str(target_int * 2), "-bf", "0",
-                "-color_primaries", cspace, "-color_trc", cspace, "-colorspace", cspace,
-            ])
+            if use_vaapi_main10:
+                enc_argv.extend([
+                    "-vaapi_device", VAAPI_DEV,
+                    "-vf", f"{enc_scale},{setparams},format=p010,hwupload",
+                    "-c:v", "hevc_vaapi", "-profile:v", "main10", "-qp", "14",
+                    "-g", str(target_int * 2), "-bf", "0",
+                    "-colorspace", cspace, "-color_primaries", cspace,
+                    "-color_trc", cspace, "-color_range", "tv",
+                ])
+            else:
+                enc_argv.extend([
+                    "-vaapi_device", VAAPI_DEV,
+                    "-vf", f"{enc_scale},{setparams},format=nv12,hwupload",
+                    "-c:v", "hevc_vaapi", "-qp", "15",
+                    "-g", str(target_int * 2), "-bf", "0",
+                    "-colorspace", cspace, "-color_primaries", cspace,
+                    "-color_trc", cspace, "-color_range", "tv",
+                ])
         else:
             enc_argv.extend([
-                "-vf", f"scale=out_color_matrix={cspace},{setparams},format=yuv420p",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", str(target_int * 2), "-bf", "0",
-                "-color_primaries", cspace, "-color_trc", cspace, "-colorspace", cspace,
+                "-vf", f"{enc_scale},{setparams},format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                "-g", str(target_int * 2), "-bf", "0",
+                "-colorspace", cspace, "-color_primaries", cspace,
+                "-color_trc", cspace, "-color_range", "tv",
             ])
         if has_aux:
             enc_argv.extend(["-c:a", "copy", "-c:s", "copy", "-shortest"])
@@ -990,15 +1102,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
                                     a_c, b_c = f1_clean, f0_clean
                                     ma_g, mb_g = m1_gpu, m0_gpu
                                     a_fid, b_fid = fid1, fid0
-                                    a_sig = 1 if prep1 is not None else 0
-                                    b_sig = 1 if prep0 is not None else 0
+                                    a_sig = prep1.version if prep1 is not None else 0
+                                    b_sig = prep0.version if prep0 is not None else 0
                                 else:
                                     ts_h = np.array([[[[frac]]]], dtype=np.float32)
                                     a_c, b_c = f0_clean, f1_clean
                                     ma_g, mb_g = m0_gpu, m1_gpu
                                     a_fid, b_fid = fid0, fid1
-                                    a_sig = 1 if prep0 is not None else 0
-                                    b_sig = 1 if prep1 is not None else 0
+                                    a_sig = prep0.version if prep0 is not None else 0
+                                    b_sig = prep1.version if prep1 is not None else 0
 
                                 if use_split_heavy and heavy_encode_req is not None:
                                     h_img0, h_feat0 = get_heavy_encoded(a_fid, a_sig, a_c)
@@ -1134,8 +1246,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 use0, use1, same_sub = sub_tracker.verify_subtitle_pair(fid0, f0, fid1, f1)
                 f0_clean, m0_gpu, prep0 = sub_tracker.get_prepared_sub(fid0, f0, use0)
                 f1_clean, m1_gpu, prep1 = sub_tracker.get_prepared_sub(fid1, f1, use1)
-            sig0 = 1 if prep0 is not None else 0
-            sig1 = 1 if prep1 is not None else 0
+            sig0 = prep0.version if prep0 is not None else 0
+            sig1 = prep1.version if prep1 is not None else 0
 
             # Time-symmetric swap for frac > 0.5 keeps RIFE in its cleaner [0, 0.5] regime (0 extra GPU cost)
             if frac > 0.5:
@@ -1411,6 +1523,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "steady_rt": round(vid_sec / loop_s, 2),
                 "wall_rt": round(vid_sec / wall_s, 2),
                 "use_split_encode": use_split_encode,
+                "vaapi_main10": use_vaapi_main10,
                 "tier1_model": "heavy" if tier1_is_heavy else "lite",
                 "heavy_enabled": hybrid_active,
                 "sub_guard_enabled": not args.no_sub_guard,
