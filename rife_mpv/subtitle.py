@@ -185,17 +185,21 @@ def detect_single_frame_sub_core(
 ) -> RawSubResult:
     """Zero-false-positive, high-recall single-frame 2-line outlined subtitle detector.
 
-    Returns (core_h, dark_shadow_h, bands) at half-res ROI coordinates, or (None, None, []).
+    Returns (core_h, dark_shadow_h, bands) on detection-grid ROI coordinates
+    (stride 2 for out_h >= 600, stride 1 for out_h < 600), or (None, None, []).
     """
     if y1 - y0 < 16 or x1 - x0 < 16:
         return None, None, []
 
-    # 0. Ultra-fast quarter-res early exit (~0.03ms on non-white scenes)
-    pq = frame_u8[0, y0:y1:4, x0:x1:4, :]
+    sub_step = 1 if out_h < 600 else 2
+    early_step = sub_step * 2
+
+    # 0. Ultra-fast coarse-grid early exit (~0.03ms on non-white scenes)
+    pq = frame_u8[0, y0:y1:early_step, x0:x1:early_step, :]
     if not ((pq[:, :, 0] > 205) & (pq[:, :, 1] > 205) & (pq[:, :, 2] > 205)).any():
         return None, None, []
 
-    patch_h = frame_u8[0, y0:y1:2, x0:x1:2, :]
+    patch_h = frame_u8[0, y0:y1:sub_step, x0:x1:sub_step, :]
     r, g, b = patch_h[:, :, 0], patch_h[:, :, 1], patch_h[:, :, 2]
     cmin = np.minimum(np.minimum(r, g), b)
     cmax = np.maximum(np.maximum(r, g), b)
@@ -292,6 +296,7 @@ def prepare_clean_subtitle_frame(
     """
     _ = dark_shadow_h  # Full-res outline/shadow shell is extracted directly at native resolution
     s = out_h / 720.0
+    sub_step = 1 if out_h < 600 else 2
 
     ry_h = np.flatnonzero(core_h.any(axis=1))
     cx_h = np.flatnonzero(core_h.any(axis=0))
@@ -302,16 +307,22 @@ def prepare_clean_subtitle_frame(
     pad_y_h = max(8, int(round(8 * s)))
     pad_x_h = max(22, int(round(24 * s)))
     by0 = max(0, int(ry_h[0]) - pad_y_h)
-    by1 = min(core_h.shape[0], (out_h - y0) >> 1, int(ry_h[-1]) + pad_y_h + 1)
+    by1 = min(core_h.shape[0], (out_h - y0) // sub_step, int(ry_h[-1]) + pad_y_h + 1)
     bx0 = max(0, int(cx_h[0]) - pad_x_h)
-    bx1 = min(core_h.shape[1], (out_w - x0) >> 1, int(cx_h[-1]) + pad_x_h + 1)
+    bx1 = min(core_h.shape[1], (out_w - x0) // sub_step, int(cx_h[-1]) + pad_x_h + 1)
     if by1 <= by0 or bx1 <= bx0:
         return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
 
-    fy0 = (y0 + by0 * 2) & ~1
-    fy1 = (y0 + by1 * 2) & ~1
-    fx0 = (x0 + bx0 * 2) & ~1
-    fx1 = (x0 + bx1 * 2) & ~1
+    if sub_step == 2:
+        fy0 = (y0 + by0 * 2) & ~1
+        fy1 = (y0 + by1 * 2) & ~1
+        fx0 = (x0 + bx0 * 2) & ~1
+        fx1 = (x0 + bx1 * 2) & ~1
+    else:
+        fy0 = max(y0, (y0 + by0) & ~1)
+        fy1 = min(y0 + core_h.shape[0], out_h, (y0 + by1 + 1) & ~1) & ~1
+        fx0 = max(x0, (x0 + bx0) & ~1)
+        fx1 = min(x0 + core_h.shape[1], out_w, (x0 + bx1 + 1) & ~1) & ~1
     bh, bw = fy1 - fy0, fx1 - fx0
     h_h, w_h = bh >> 1, bw >> 1
     if h_h <= 0 or w_h <= 0:
@@ -323,56 +334,101 @@ def prepare_clean_subtitle_frame(
     cmax = np.maximum(np.maximum(r_f, g_f), b_f)
     chroma = cmax - cmin
 
-    core_up = np.repeat(np.repeat(core_h[by0 : by0 + h_h, bx0 : bx0 + w_h], 2, axis=0), 2, axis=1)
+    if sub_step == 2:
+        core_up = np.repeat(np.repeat(core_h[by0 : by0 + h_h, bx0 : bx0 + w_h], 2, axis=0), 2, axis=1)
+    else:
+        core_up = core_h[fy0 - y0 : fy1 - y0, fx0 - x0 : fx1 - x0]
     white_f = (cmin > 180) & (chroma < 48)
     dark_95 = cmax < 95
 
-    # Full-res geodesic dilation inside white_f
+    # Full-res geodesic dilation inside white_f (and dark-outline-bracketed subpixel strokes <720p)
     core_f = core_up & white_f
-    n_geo = max(2, int(round(2 * s)))
-    for _ in range(n_geo):
-        core_f = _dilate_box(core_f, 1) & white_f
+    if out_h >= 720:
+        n_geo = max(2, int(round(2 * s)))
+        for _ in range(n_geo):
+            core_f = _dilate_box(core_f, 1) & white_f
+    else:
+        dark_ol = cmax < 45
+        sub_sand = (
+            (_dilate_dir_left(dark_ol, 3) & _dilate_dir_right(dark_ol, 3))
+            | (_dilate_dir_up(dark_ol, 3) & _dilate_dir_down(dark_ol, 3))
+        )
+        white_sub = white_f | ((cmin > 130) & (chroma < 48) & sub_sand)
+        for _ in range(6):
+            core_f = _dilate_box(core_f, 1) & white_sub
 
     # Thin punctuation / em-dash / accent recovery (handles 2px-tall subpixel horizontal strokes
     # skipped by half-res [::2,::2] sampling without picking up bright background surfaces)
-    band_rows = _dilate_1d_v(core_up, max(4, int(round(4 * s)))).any(axis=1)[:, None]
-    near_text = (
-        _dilate_1d_h(_dilate_1d_v(core_up, max(8, int(round(8 * s)))), max(36, int(round(36 * s))))
-        & band_rows
-    )
-    cand_punct = (cmin > 185) & (chroma < 45) & (~core_f) & near_text
-    if cand_punct.any():
+    if out_h >= 720:
+        r_band_v = max(4, int(round(4 * s)))
+        r_near_v = max(8, int(round(8 * s)))
+        r_near_h = max(36, int(round(36 * s)))
         r_v = max(4, int(round(5 * s)))
         r_v_touch = max(2, int(round(2 * s)))
+        r_h = max(28, int(round(32 * s)))
+        r_blob_f = max(5, int(round(5 * s)))
+    else:
+        r_band_v = max(2, int(round(4 * s)))
+        r_near_v = max(4, int(round(8 * s)))
+        r_near_h = max(16, int(round(36 * s)))
+        r_v = max(3, int(round(5 * s)))
+        r_v_touch = max(1, int(round(2 * s)))
+        r_h = max(14, int(round(32 * s)))
+        r_blob_f = max(3, int(round(5 * s)))
+
+    band_rows = _dilate_1d_v(core_up, r_band_v).any(axis=1)[:, None]
+    near_text = (
+        _dilate_1d_h(_dilate_1d_v(core_up, r_near_v), r_near_h)
+        & band_rows
+    )
+    if out_h >= 720:
+        cand_punct = (cmin > 185) & (chroma < 45) & (~core_f) & near_text
+    else:
+        cand_punct = (
+            (((cmin > 185) & (chroma < 45)) | ((cmin > 140) & (chroma < 45) & sub_sand))
+            & (~core_f)
+            & near_text
+        )
+    if cand_punct.any():
         v_brack = (
             _dilate_dir_up(dark_95, r_v)
             & _dilate_dir_down(dark_95, r_v)
             & _dilate_1d_v(dark_95, r_v_touch)
         )
-        cand_punct &= v_brack
+        if out_h >= 720:
+            cand_punct &= v_brack
+        else:
+            cand_punct &= v_brack | sub_sand
         if cand_punct.any():
-            r_h = max(28, int(round(32 * s)))
             h_brack = _dilate_dir_left(dark_95, r_h) & _dilate_dir_right(dark_95, r_h)
             cand_punct &= h_brack
             if cand_punct.any():
-                r_blob_f = max(5, int(round(5 * s)))
                 big_white_f = _dilate_box(_erode_box(white_f, r_blob_f), r_blob_f + 2)
                 white_punct = cand_punct & (~big_white_f)
                 if white_punct.any():
                     punct_grow = white_punct
-                    for _ in range(2):
-                        punct_grow = _dilate_box(punct_grow, 1) & white_f & (~big_white_f)
+                    grow_mask = white_f if out_h >= 720 else white_sub
+                    grow_steps = 2 if out_h >= 720 else 4
+                    for _ in range(grow_steps):
+                        punct_grow = _dilate_box(punct_grow, 1) & grow_mask & (~big_white_f)
                     core_f |= punct_grow
 
     if not core_f.any():
         return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
 
     # Step 2: Thickness-adaptive full-res outline + drop-shadow shell
-    r_inner_aa = max(1, int(round(1 * s)))
-    r_glyph = max(2, int(round(2 * s)))
-    r_ol_min = max(3, int(round(3 * s)))
-    r_step = max(2, int(round(2 * s)))
-    r_valid = max(2, int(round(2 * s)))
+    if out_h >= 720:
+        r_inner_aa = max(1, int(round(1 * s)))
+        r_glyph = max(2, int(round(2 * s)))
+        r_ol_min = max(3, int(round(3 * s)))
+        r_step = max(2, int(round(2 * s)))
+        r_valid = max(2, int(round(2 * s)))
+    else:
+        r_inner_aa = max(1, int(round(1 * s)))
+        r_glyph = max(1, int(round(2 * s)))
+        r_ol_min = max(2, int(round(3 * s)))
+        r_step = max(1, int(round(2 * s)))
+        r_valid = max(1, int(round(2 * s)))
 
     d_inner = _dilate_box(core_f, r_inner_aa)
     d_glyph = _dilate_box(d_inner, r_glyph - r_inner_aa)
