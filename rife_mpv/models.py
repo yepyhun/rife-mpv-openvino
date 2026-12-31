@@ -165,11 +165,12 @@ def _build_warp_and_err_outputs(
     if not with_err_tiles:
         return [out_nhwc.output(0)]
 
-    # GPU per-64x64-tile telemetry ([1, 4, tile_h, tile_w] f32):
-    #   ch0 = blend_err  (2-LSB noise deadzone + 0.12 dark-OLED Weber floor * blend uncertainty)
-    #   ch1 = warp_err   (2-LSB noise deadzone + 0.12 dark-OLED Weber floor)
-    #   ch2 = kin_err    (blend-weighted pan-invariant kinematic disagreement in native output px)
-    #   ch3 = disp_px    (blend-weighted implied local pixel displacement in native output px)
+    # GPU per-64x64-tile telemetry ([1, 5, tile_h, tile_w] f32):
+    #   ch0 = blend_err      (2-LSB noise deadzone + 0.12 dark-OLED Weber floor * blend uncertainty)
+    #   ch1 = warp_err       (2-LSB noise deadzone + 0.12 dark-OLED Weber floor)
+    #   ch2 = kin_err        (blend-weighted pan-invariant kinematic disagreement in native output px)
+    #   ch3 = disp_px        (blend-weighted implied local pixel displacement in native output px)
+    #   ch4 = raw_blend_err  (un-Weber-normalized |w0 - w1| * blend_weight in [0, 1], 16x16->4x4 max)
     # Weighting ch2/ch3 by blend_weight = 1 - |2*mask - 1| suppresses unconstrained unused-branch
     # flow explosions (e.g. heavy model at frac<0.08 or frac>0.90 where mask->0 or 1) and clean
     # disocclusions while preserving full sensitivity wherever two branches are actually blended.
@@ -186,6 +187,7 @@ def _build_warp_and_err_outputs(
     two = ops.constant(np.array(2.0, dtype=np.float32))
     blend_weight = ops.subtract(one, ops.abs(ops.subtract(ops.multiply(two, mask_up), one)))
     blend_err = ops.multiply(warp_err, blend_weight)
+    raw_blend_err = ops.multiply(raw_diff_clean, blend_weight)
 
     ts_node = ts_in if ts_in is not None else ops.constant(np.array([[[[0.5]]]], dtype=np.float32))
     px_scale = ops.constant(
@@ -219,26 +221,26 @@ def _build_warp_and_err_outputs(
     pad_r = (-out_w) % 64
     if out_h == flow_h * 2 and out_w == flow_w * 2:
         # Fast 0.5x flow-res pooling: exact 1-to-1 alignment with 64x64 output tiles without 1080p upsample.
-        err_bw = ops.concat([blend_err, warp_err], axis=1)
+        err_bwr = ops.concat([blend_err, warp_err, raw_blend_err], axis=1)
         if pad_b > 0 or pad_r > 0:
-            err_bw_pad = ops.pad(
-                err_bw,
+            err_bwr_pad = ops.pad(
+                err_bwr,
                 ops.constant(np.array([0, 0, 0, 0], dtype=np.int64)),
                 ops.constant(np.array([0, 0, pad_b, pad_r], dtype=np.int64)),
                 "edge",
             )
         else:
-            err_bw_pad = err_bw
-        bw_p1 = ops.avg_pool(
-            err_bw_pad,
+            err_bwr_pad = err_bwr
+        bwr_p1 = ops.avg_pool(
+            err_bwr_pad,
             strides=[16, 16],
             pads_begin=[0, 0],
             pads_end=[0, 0],
             kernel_shape=[16, 16],
             exclude_pad=True,
         )
-        bw_tiles = ops.max_pool(
-            bw_p1,
+        bwr_tiles = ops.max_pool(
+            bwr_p1,
             strides=[4, 4],
             dilations=[1, 1],
             pads_begin=[0, 0],
@@ -278,7 +280,10 @@ def _build_warp_and_err_outputs(
             pads_end=[0, 0],
             kernel_shape=[4, 4],
         )
-        err_tiles = ops.concat([bw_tiles.output(0), kd_tiles.output(0)], axis=1)
+        b_tile, w_tile, rb_tile = ops.split(
+            bwr_tiles.output(0), ops.constant(np.array(1, dtype=np.int64)), 3
+        ).outputs()
+        err_tiles = ops.concat([b_tile, w_tile, kd_tiles.output(0), rb_tile], axis=1)
         return [out_nhwc.output(0), err_tiles.output(0)]
 
     if flow_h == out_h and flow_w == out_w:
@@ -288,16 +293,16 @@ def _build_warp_and_err_outputs(
     kd_weight_up = ops.multiply(blend_weight, clean_w_up) if clean_w_up is not None else blend_weight
     kin_disp_up = ops.multiply(kin_disp_up, kd_weight_up)
 
-    err_4ch = ops.concat([blend_err, warp_err, kin_disp_up], axis=1)
+    err_5ch = ops.concat([blend_err, warp_err, kin_disp_up, raw_blend_err], axis=1)
     if pad_b > 0 or pad_r > 0:
         err_pad = ops.pad(
-            err_4ch,
+            err_5ch,
             ops.constant(np.array([0, 0, 0, 0], dtype=np.int64)),
             ops.constant(np.array([0, 0, pad_b, pad_r], dtype=np.int64)),
             "edge",
         )
     else:
-        err_pad = err_4ch
+        err_pad = err_5ch
 
     # Sharper sub-tile pooling: 16x16 avg_pool -> 4x4 max_pool preserves 64x64 grid without 4x dilution
     pool1 = ops.avg_pool(
@@ -389,7 +394,7 @@ def build_native_rife_model(
         m1_u8=m1_u8,
         ts_in=ts_in,
     )
-    sub_tag = "sub3_v3_err4" if with_err_tiles else "sub3_v3"
+    sub_tag = "sub3_v3_err5" if with_err_tiles else "sub3_v3"
     fused = ov.Model(
         outs,
         [img0_u8, img1_u8, ts_in, m0_u8, m1_u8],
@@ -527,7 +532,7 @@ def build_split_rife_models(
         m1_u8=m1_u8,
         ts_in=ts_in,
     )
-    err_tag = "_v3_err4" if with_err_tiles else "_v3"
+    err_tag = "_v3_err5" if with_err_tiles else "_v3"
     flow_warp_model = ov.Model(
         outs,
         [img0_u8, img1_u8, img0_lo_p, img1_lo_p, feat0_p, feat1_p, ts_in, m0_u8, m1_u8],

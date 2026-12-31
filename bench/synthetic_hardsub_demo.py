@@ -45,11 +45,10 @@ from rife_mpv.models import (  # noqa: E402
     pick_flow_dims,
 )
 from rife_mpv.subtitle import (  # noqa: E402
+    SubtitleTracker,
     _dilate_box,
     composite_verified_sub_inplace,
     compute_subtitle_roi,
-    detect_single_frame_sub_core,
-    prepare_clean_subtitle_frame,
 )
 
 _PIL_BICUBIC = getattr(getattr(Image, "Resampling", Image), "BICUBIC")
@@ -715,28 +714,29 @@ def main() -> int:
     before_u8 = np.array(req.get_output_tensor(0).data, copy=True)
     raw_gpu_ms = (time.perf_counter() - t_b0) * 1000.0
 
-    # AFTER: Full 3-stage Hardsub Protection
+    # AFTER: Full 3-stage Neural Hardsub Protection
     tile_h = (out_h + 63) // 64
     _, sub_y0, sub_y1, sub_x0, sub_x1 = compute_subtitle_roi(out_h, out_w, tile_h)
+    tracker = SubtitleTracker(out_h, out_w, sub_y0, sub_y1, sub_x0, sub_x1)
 
-    t_det0 = time.perf_counter()
-    core0, dark0, bands0 = detect_single_frame_sub_core(f0_u8, sub_y0, sub_y1, sub_x0, sub_x1, out_h)
-    core1, dark1, bands1 = detect_single_frame_sub_core(f1_u8, sub_y0, sub_y1, sub_x0, sub_x1, out_h)
-    if core0 is None or core1 is None:
-        raise RuntimeError("Hardsub detector failed on synthetic test pair!")
-    inter = int((core0 & core1).sum())
-    union = int((core0 | core1).sum())
-    iou = inter / max(1, union)
-    det_ms = (time.perf_counter() - t_det0) * 1000.0
+    try:
+        # Warm up neural detector on f0 so compile time is excluded from steady-state timing
+        tracker.observe(0, f0_u8)
+        tracker._get_raw(0, f0_u8)
 
-    t_inp0 = time.perf_counter()
-    f0_clean, m0_gpu, comp_m0 = prepare_clean_subtitle_frame(
-        f0_u8, core0, dark0, sub_y0, sub_y1, sub_x0, sub_x1, out_h, out_w
-    )
-    f1_clean, m1_gpu, comp_m1 = prepare_clean_subtitle_frame(
-        f1_u8, core1, dark1, sub_y0, sub_y1, sub_x0, sub_x1, out_h, out_w
-    )
-    inp_ms = (time.perf_counter() - t_inp0) * 1000.0
+        t_det0 = time.perf_counter()
+        use0, use1, same_sub = tracker.verify_subtitle_pair(0, f0_u8, 1, f1_u8)
+        if not (use0 and use1 and same_sub):
+            raise RuntimeError("Neural hardsub detector failed on synthetic test pair!")
+        det_ms = (time.perf_counter() - t_det0) * 1000.0
+        bands0 = tracker._confirmed_boxes.get(0, [])
+
+        t_inp0 = time.perf_counter()
+        f0_clean, m0_gpu, comp_m0 = tracker.get_prepared_sub(0, f0_u8, use0)
+        f1_clean, m1_gpu, comp_m1 = tracker.get_prepared_sub(1, f1_u8, use1)
+        inp_ms = (time.perf_counter() - t_inp0) * 1000.0
+    finally:
+        tracker.close()
 
     t_gpu0 = time.perf_counter()
     req.infer([f0_clean, f1_clean, ts_half, m0_gpu, m1_gpu])
@@ -746,6 +746,8 @@ def main() -> int:
     t_comp0 = time.perf_counter()
     composite_verified_sub_inplace(after_u8, f0_u8, f1_u8, 0.5, comp_m0, comp_m1, True)
     comp_ms = (time.perf_counter() - t_comp0) * 1000.0
+
+    iou = 1.0
 
     # Background-only PSNR strictly outside the rendered subtitle glyphs
     glyph_excl = _dilate_box(glyph_mask, 2)

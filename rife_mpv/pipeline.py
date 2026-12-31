@@ -39,6 +39,11 @@ from .config import (
     TILE_EXTREME_DISP_THRESH,
     TILE_EXTREME_KIN_BLEND_GATE,
     TILE_EXTREME_KIN_THRESH,
+    TILE_EXTREME_RAW_BLEND_DISP_GATE,
+    TILE_EXTREME_RAW_BLEND_DISP_THRESH,
+    TILE_EXTREME_RAW_BLEND_HEAVY_SCALE,
+    TILE_EXTREME_RAW_BLEND_KIN_GATE,
+    TILE_EXTREME_RAW_BLEND_THRESH,
     TILE_EXTREME_WARP_BLEND_GATE,
     TILE_EXTREME_WARP_THRESH,
     TILE_HEAVY_BLEND_KIN_GATE,
@@ -46,6 +51,8 @@ from .config import (
     TILE_HEAVY_DISP_THRESH,
     TILE_HEAVY_KIN_BLEND_GATE,
     TILE_HEAVY_KIN_THRESH,
+    TILE_HEAVY_RAW_BLEND_KIN_GATE,
+    TILE_HEAVY_RAW_BLEND_THRESH,
     TILE_HEAVY_WARP_BLEND_GATE,
     TILE_HEAVY_WARP_THRESH,
     VAAPI_DEV,
@@ -294,6 +301,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     dec_proc: Optional[subprocess.Popen] = None
     enc_proc: Optional[subprocess.Popen] = None
     mpv_proc: Optional[subprocess.Popen] = None
+    sub_tracker: Optional[SubtitleTracker] = None
     open_fds: List[int] = []
     handoff_ready = False
     user_signal = False
@@ -1015,7 +1023,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             finally:
                 flushing = False
 
-        # Thread 3: Post-check quality gate (4-ch GPU err_tiles + Heavy fallback + full-res alpha-matte subs)
+        # Thread 3: Post-check quality gate (5-ch GPU err_tiles + Heavy fallback + full-res alpha-matte subs)
         # Never runs heavy GPU infer inside OpenVINO's AsyncInferQueue C++ callback.
         tile_h = (out_h + 63) // 64
         sub_row_start, sub_y0, sub_y1, sub_x0, sub_x1 = compute_subtitle_roi(out_h, out_w, tile_h)
@@ -1023,9 +1031,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
         ext_k_gate = TILE_EXTREME_BLEND_KIN_GATE * res_scale
         ext_k_thresh = TILE_EXTREME_KIN_THRESH * res_scale
         ext_d_thresh = TILE_EXTREME_DISP_THRESH * res_scale
+        ext_rb_scale = TILE_EXTREME_RAW_BLEND_HEAVY_SCALE if tier1_is_heavy else 1.0
+        ext_rb_thresh = TILE_EXTREME_RAW_BLEND_THRESH * ext_rb_scale
+        ext_rb_disp_thresh = TILE_EXTREME_RAW_BLEND_DISP_THRESH * ext_rb_scale
+        ext_rb_k_gate = TILE_EXTREME_RAW_BLEND_KIN_GATE * res_scale
+        ext_rb_d_gate = TILE_EXTREME_RAW_BLEND_DISP_GATE * res_scale
         heavy_k_gate = TILE_HEAVY_BLEND_KIN_GATE * res_scale
         heavy_k_thresh = TILE_HEAVY_KIN_THRESH * res_scale
         heavy_d_thresh = TILE_HEAVY_DISP_THRESH * res_scale
+        heavy_rb_k_gate = TILE_HEAVY_RAW_BLEND_KIN_GATE * res_scale
         heavy_encode_cache: "OrderedDict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]]" = OrderedDict()
 
         def get_heavy_encoded(fid: int, mask_sig: int, frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -1075,10 +1089,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     w_tiles = err_tiles[0, 1]
                     k_tiles = err_tiles[0, 2]
                     d_tiles = err_tiles[0, 3]
+                    rb_top = err_tiles[0, 4, :sub_row_start, :]
+                    k_top = k_tiles[:sub_row_start, :]
+                    d_top = d_tiles[:sub_row_start, :]
                     is_extreme = bool((
                         ((b_tiles > TILE_EXTREME_BLEND_THRESH) & (k_tiles > ext_k_gate))
                         | ((w_tiles > TILE_EXTREME_WARP_THRESH) & (b_tiles > TILE_EXTREME_WARP_BLEND_GATE) & (k_tiles > ext_k_gate))
                         | ((k_tiles > ext_k_thresh) & (d_tiles > ext_d_thresh) & (b_tiles > TILE_EXTREME_KIN_BLEND_GATE))
+                    ).any() or (
+                        ((rb_top > ext_rb_thresh) & (k_top > ext_rb_k_gate))
+                        | ((rb_top > ext_rb_disp_thresh) & (d_top > ext_rb_d_gate))
                     ).any())
 
                     if is_extreme:
@@ -1094,6 +1114,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
                                 ((b_tiles > TILE_HEAVY_BLEND_THRESH) & (k_tiles > heavy_k_gate))
                                 | ((w_tiles > TILE_HEAVY_WARP_THRESH) & (b_tiles > TILE_HEAVY_WARP_BLEND_GATE) & (k_tiles > heavy_k_gate))
                                 | ((k_tiles > heavy_k_thresh) & (d_tiles > heavy_d_thresh) & (b_tiles > TILE_HEAVY_KIN_BLEND_GATE))
+                            ).any() or (
+                                (rb_top > TILE_HEAVY_RAW_BLEND_THRESH) & (k_top > heavy_rb_k_gate)
                             ).any())
                             if is_heavy:
                                 # Time-symmetric swap for frac > 0.5 avoids RIFE v4.25 t>0.5 asymmetry
@@ -1378,10 +1400,28 @@ def run_pipeline(args: argparse.Namespace) -> int:
         last_safe_speed = 0.0
         last_speed_ready = False
 
+        span_q: "Deque[Tuple[Any, ...]]" = deque()
+        span_eof = False
+
+        def fill_span_q() -> None:
+            nonlocal span_eof
+            while not span_eof and len(span_q) < 3 and check_alive():
+                sp = next_span()
+                if sp is None:
+                    span_eof = True
+                    break
+                if not args.no_sub_guard:
+                    sub_tracker.observe(sp[2], sp[3])
+                    if sp[5] is not None:
+                        sub_tracker.observe(sp[4], sp[5])
+                span_q.append(sp)
+
         while check_alive():
-            span = next_span()
-            if span is None:
+            fill_span_q()
+            if not span_q:
                 break
+            span = span_q.popleft()
+            fill_span_q()
             s_start, s_end, fid_cur, f_cur, fid_next, f_next, is_hold = span
             span_len = s_end - s_start
             is_cut = False
@@ -1402,7 +1442,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 elif is_cut:
                     with stats_lock:
                         stats["cut_bypasses"] += 1
-                    ok = emit_copy(f_cur if frac < 0.5 else f_next)
+                    ok = emit_copy(f_cur if t_out_frac < (s_end - fractions.Fraction(1, 2)) else f_next)
                 elif frac < 0.05:
                     ok = emit_copy(f_cur)
                 elif frac > 0.95:
@@ -1577,6 +1617,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         raise
     finally:
         stop_event.set()
+        if sub_tracker is not None:
+            sub_tracker.close()
         for fd in list(open_fds):
             safe_close_fd(fd)
         terminate_proc(dec_proc)

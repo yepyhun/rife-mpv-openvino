@@ -18,6 +18,10 @@ XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
 MODEL_DIR = os.environ.get("RIFE_MODEL_DIR") or os.path.join(XDG_DATA_HOME, "rife-openvino")
 MODEL_PATH = os.path.join(MODEL_DIR, "rife_v4.25_lite.onnx")
 HEAVY_MODEL_PATH = os.path.join(MODEL_DIR, "rife_v4.25_heavy.onnx")
+TEXT_DET_MODEL_PATH = os.environ.get("RIFE_TEXT_DET_MODEL") or os.path.join(
+    MODEL_DIR, "ppocrv5_mobile_det.onnx"
+)
+TEXT_DET_DEVICE = os.environ.get("RIFE_TEXT_DET_DEVICE") or "CPU"
 HUD_SCRIPT = os.path.join(MODEL_DIR, "rife-hud.lua")
 CACHE_DIR = os.environ.get("RIFE_CACHE_DIR") or os.path.join(XDG_CACHE_HOME, "rife-openvino")
 CAS_SHADER = os.path.join(XDG_CONFIG_HOME, "mpv", "shaders", "CAS-scaled.glsl")
@@ -41,9 +45,10 @@ DUP_HOT_THRESH = 0.0070
 CUT_MEAN_THRESH = 0.072
 CUT_HOT25_THRESH = 0.22
 
-# RIFE 2.3 Hybrid 4-channel GPU err_tiles thresholds (16x16 avg -> 4x4 max sub-tile pooling;
+# RIFE 2.3 Hybrid 5-channel GPU err_tiles thresholds (16x16 avg -> 4x4 max sub-tile pooling;
 # ch0=blend_err, ch1=warp_err with dark-OLED Weber floor 0.12 + 2-LSB deadzone;
-# ch2=kin_err, ch3=disp_px in native pixels @ 720p reference scale, scaled by max(1.0, out_h/720.0)).
+# ch2=kin_err, ch3=disp_px in native pixels @ 720p reference scale, scaled by max(1.0, out_h/720.0);
+# ch4=raw_blend_err un-Weber-normalized |w0 - w1| * blend_weight in [0, 1], masked to [:sub_row_start]).
 TILE_EXTREME_BLEND_THRESH = 0.48
 TILE_EXTREME_WARP_THRESH = 0.72
 TILE_EXTREME_WARP_BLEND_GATE = 0.20
@@ -51,6 +56,11 @@ TILE_EXTREME_BLEND_KIN_GATE = 5.0
 TILE_EXTREME_KIN_THRESH = 9.0
 TILE_EXTREME_DISP_THRESH = 40.0
 TILE_EXTREME_KIN_BLEND_GATE = 0.14
+TILE_EXTREME_RAW_BLEND_THRESH = 0.204
+TILE_EXTREME_RAW_BLEND_KIN_GATE = 2.9
+TILE_EXTREME_RAW_BLEND_DISP_THRESH = 0.215
+TILE_EXTREME_RAW_BLEND_DISP_GATE = 28.0
+TILE_EXTREME_RAW_BLEND_HEAVY_SCALE = 1.45
 
 TILE_HEAVY_BLEND_THRESH = 0.28
 TILE_HEAVY_WARP_THRESH = 0.56
@@ -59,6 +69,8 @@ TILE_HEAVY_BLEND_KIN_GATE = 2.8
 TILE_HEAVY_KIN_THRESH = 4.0
 TILE_HEAVY_DISP_THRESH = 30.0
 TILE_HEAVY_KIN_BLEND_GATE = 0.05
+TILE_HEAVY_RAW_BLEND_THRESH = 0.145
+TILE_HEAVY_RAW_BLEND_KIN_GATE = 2.0
 
 # LRU cache capacities
 ENCODE_CACHE_MAX = 8

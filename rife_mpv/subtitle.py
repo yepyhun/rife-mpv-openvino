@@ -1,48 +1,67 @@
-"""Unified full-res subpixel alpha-matte hardsub engine: detection, verification, clean-flow inpainting, and compositing."""
+"""Neural PP-OCRv5 hardsub engine: async OpenVINO ROI detection, 5-frame temporal tracking,
+clean-plate inpainting, and universal color-agnostic alpha-matte compositing."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+import math
+import os
+import sys
+from typing import Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
 
-from .config import SUB_PREP_CACHE_MAX, SUB_RAW_CACHE_MAX
+from .config import (
+    CACHE_DIR,
+    SUB_PREP_CACHE_MAX,
+    SUB_RAW_CACHE_MAX,
+    TEXT_DET_DEVICE,
+    TEXT_DET_MODEL_PATH,
+)
 
 _PIL_BILINEAR = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
 _VOID3 = np.dtype((np.void, 3))
+_DET_H, _DET_W = 192, 960
+_DIFF_SKIP_THRESH = 1.5
+_OBS_MAX = max(12, SUB_RAW_CACHE_MAX)
+
+
+@dataclass(frozen=True)
+class DetBox:
+    """Detected text line box in ROI coordinates (unclipped box + DBNet shrunk kernel)."""
+
+    y0: int
+    y1: int
+    x0: int
+    x1: int
+    ky0: int
+    ky1: int
+    kx0: int
+    kx1: int
+    peak: float
+    carried: bool = False
 
 
 @dataclass
 class PreparedSub:
+    """Per-frame universal alpha matte and foreground ink buffer inside tight crop."""
+
     fy0: int
     fy1: int
     fx0: int
     fx1: int
-    gy: np.ndarray        # 1D int32 local y indices inside [fy0:fy1, fx0:fx1] for Zone 1 verbatim copy
-    gx: np.ndarray        # 1D int32 local x indices
-    ry: np.ndarray        # 1D int32 local y indices for Zone 2 dark rim/shadow (where a_rim > 2)
-    rx: np.ndarray        # 1D int32 local x indices
-    a_rim: np.ndarray     # 1D uint8 alpha (0..255) at (ry, rx)
-    obs_rim: np.ndarray   # 1D bool background observability (Y_B >= 24) at (ry, rx)
-    alpha_u8: np.ndarray  # 2D uint8 (bh, bw) full-res dark rim alpha inside [fy0:fy1, fx0:fx1]
-    obs_b: np.ndarray     # 2D bool (bh, bw) Y_B >= 24 inside [fy0:fy1, fx0:fx1]
-    f_ol: np.ndarray      # shape (3,) uint8 estimated outline ink color (0,0,0 for black outlines)
-    mode: str = "outlined"  # "outlined" (Path A) or "soft" (Path B / outline-free / soft-shadow)
-    version: int = 1        # Monotonic revision id for GPU encode cache invalidation
-    by: Optional[np.ndarray] = None        # 1D int32 Zone 2a bright AA indices (mode="soft")
-    bx: Optional[np.ndarray] = None        # 1D int32 Zone 2a bright AA indices (mode="soft")
-    ab_rim: Optional[np.ndarray] = None    # 1D uint8 bright AA alpha (0..255)
-    obs_br_rim: Optional[np.ndarray] = None  # 1D bool bright AA observability (Y_fg - Y_B >= 32)
-    alpha_b_u8: Optional[np.ndarray] = None  # 2D uint8 (bh, bw) full-res bright AA alpha
-    obs_br: Optional[np.ndarray] = None    # 2D bool (bh, bw) Y_fg - Y_B >= 32
-    f_fg: Optional[np.ndarray] = None      # shape (3,) uint8 foreground ink color (mode="soft")
+    alpha_u8: np.ndarray
+    fg_u8: np.ndarray
+    obs_b: np.ndarray
+    core_mask: np.ndarray
+    version: int = 1
 
 
-RawSubResult = Tuple[Optional[np.ndarray], Optional[np.ndarray], List[Tuple[int, int, int, int]]]
 PreparedSubResult = Tuple[np.ndarray, np.ndarray, Optional[PreparedSub]]
+_DetResult = Tuple[Optional[np.ndarray], List[DetBox]]
 
 
 def detect_letterbox_bar_h(frame_u8: np.ndarray) -> int:
@@ -51,1474 +70,527 @@ def detect_letterbox_bar_h(frame_u8: np.ndarray) -> int:
     max_bar = int(out_h * 0.18)
     if max_bar < 16:
         return 0
-    sub_top = frame_u8[0, :max_bar, ::8, :]
-    sub_bot = frame_u8[0, out_h - max_bar : out_h, ::8, :]
-    top_blk = (sub_top.max(axis=2) < 18).mean(axis=1) >= 0.96
-    bot_blk = (sub_bot.max(axis=2) < 18).mean(axis=1) >= 0.96
-
-    top_non = np.flatnonzero(~top_blk)
+    top_non = np.flatnonzero((frame_u8[0, :max_bar, ::8, :].max(axis=2) < 18).mean(axis=1) < 0.96)
+    bot_non = np.flatnonzero((frame_u8[0, out_h - max_bar :, ::8, :].max(axis=2) < 18).mean(axis=1)[::-1] < 0.96)
     top_h = int(top_non[0]) if top_non.size else max_bar
-    bot_non = np.flatnonzero(~bot_blk[::-1])
     bot_h = int(bot_non[0]) if bot_non.size else max_bar
-
     bar_h = min(top_h, bot_h)
     if bar_h < 16 or abs(top_h - bot_h) > max(4, bar_h // 8):
         return 0
-    # Confirm active interior is not a fade-to-black frame
     mid = frame_u8[0, bar_h : out_h - bar_h : 8, ::16, :]
-    if mid.size == 0 or int(mid.max()) <= 35:
-        return 0
-    return bar_h & ~1
+    return (bar_h & ~1) if (mid.size > 0 and int(mid.max()) > 35) else 0
 
 
 def compute_subtitle_roi(
     out_h: int, out_w: int, tile_h: int, bar_h: int = 0
 ) -> Tuple[int, int, int, int, int]:
-    """Compute subtitle tile split row and even-aligned 2-line bottom ROI (y0, y1, x0, x1).
-
-    When symmetric letterbox bars are present (bar_h > 0), shifts y0 upward proportionally
-    above the bottom letterbox bar while preserving y1 so subs straddling the bar stay covered.
-    """
+    """Compute subtitle tile split row and even-aligned bottom 30% ROI (y0, y1, x0, x1)."""
     sub_row_start = min(tile_h - 1, max(1, int(round((out_h * 0.82) / 64.0))))
     base_y0 = int(out_h * 0.70) & ~1
-    if bar_h > 0 and (out_h - 2 * bar_h) >= 64:
-        act_h = out_h - 2 * bar_h
-        y0 = min(base_y0, max(bar_h, int(bar_h + act_h * 0.70)) & ~1)
-    else:
-        y0 = base_y0
-    y1 = min(out_h, int(round(out_h * 0.99)) & ~1)
-    x0 = int(out_w * 0.03) & ~1
-    x1 = min(out_w, int(round(out_w * 0.97)) & ~1)
-    return sub_row_start, y0, y1, x0, x1
-
-
-def _dilate_1d_h(m: np.ndarray, r: int) -> np.ndarray:
-    """Exact 1D horizontal binary dilation by radius r."""
-    out = m.copy()
-    w = m.shape[1]
-    if w <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < w:
-            tmp = out.copy()
-            tmp[:, d:] |= out[:, :-d]
-            tmp[:, :-d] |= out[:, d:]
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _dilate_1d_v(m: np.ndarray, r: int) -> np.ndarray:
-    """Exact 1D vertical binary dilation by radius r."""
-    out = m.copy()
-    h = m.shape[0]
-    if h <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < h:
-            tmp = out.copy()
-            tmp[d:, :] |= out[:-d, :]
-            tmp[:-d, :] |= out[d:, :]
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
+    y0 = min(base_y0, max(bar_h, int(bar_h + (out_h - 2 * bar_h) * 0.70)) & ~1) if (bar_h > 0 and out_h - 2 * bar_h >= 64) else base_y0
+    return sub_row_start, y0, min(out_h, int(round(out_h * 0.99)) & ~1), int(out_w * 0.03) & ~1, min(out_w, int(round(out_w * 0.97)) & ~1)
 
 
 def _dilate_box(m: np.ndarray, r: int) -> np.ndarray:
+    """Separable binary box dilation by radius r in O(log r) passes."""
+    out = m.copy()
     if r <= 0:
-        return m.copy()
-    return _dilate_1d_v(_dilate_1d_h(m, r), r)
-
-
-def _erode_box(m: np.ndarray, r: int) -> np.ndarray:
-    if r <= 0:
-        return m.copy()
-    return ~_dilate_box(~m, r)
-
-
-def _dilate_dir_left(m: np.ndarray, r: int) -> np.ndarray:
-    """True at x if any m[x - r .. x] is True (dark to the LEFT)."""
-    out = m.copy()
-    w = m.shape[1]
-    if w <= 1 or r <= 0:
         return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < w:
-            tmp = out.copy()
-            tmp[:, d:] |= out[:, :-d]
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _dilate_dir_right(m: np.ndarray, r: int) -> np.ndarray:
-    """True at x if any m[x .. x + r] is True (dark to the RIGHT)."""
-    out = m.copy()
-    w = m.shape[1]
-    if w <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < w:
-            tmp = out.copy()
-            tmp[:, :-d] |= out[:, d:]
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _dilate_dir_up(m: np.ndarray, r: int) -> np.ndarray:
-    """True at y if any m[y - r .. y] is True (dark ABOVE)."""
-    out = m.copy()
-    h = m.shape[0]
-    if h <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < h:
-            tmp = out.copy()
-            tmp[d:, :] |= out[:-d, :]
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _dilate_dir_down(m: np.ndarray, r: int) -> np.ndarray:
-    """True at y if any m[y .. y + r] is True (dark BELOW)."""
-    out = m.copy()
-    h = m.shape[0]
-    if h <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < h:
-            tmp = out.copy()
-            tmp[:-d, :] |= out[d:, :]
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _min_dir_left(arr: np.ndarray, r: int) -> np.ndarray:
-    """1D sliding minimum over [x - r .. x] in O(log r) steps."""
-    out = arr.copy()
-    w = arr.shape[1]
-    if w <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < w:
-            tmp = out.copy()
-            np.minimum(tmp[:, d:], out[:, :-d], out=tmp[:, d:])
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _min_dir_right(arr: np.ndarray, r: int) -> np.ndarray:
-    """1D sliding minimum over [x .. x + r] in O(log r) steps."""
-    out = arr.copy()
-    w = arr.shape[1]
-    if w <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < w:
-            tmp = out.copy()
-            np.minimum(tmp[:, :-d], out[:, d:], out=tmp[:, :-d])
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _min_dir_up(arr: np.ndarray, r: int) -> np.ndarray:
-    """1D sliding minimum over [y - r .. y] in O(log r) steps."""
-    out = arr.copy()
-    h = arr.shape[0]
-    if h <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < h:
-            tmp = out.copy()
-            np.minimum(tmp[d:, :], out[:-d, :], out=tmp[d:, :])
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _min_dir_down(arr: np.ndarray, r: int) -> np.ndarray:
-    """1D sliding minimum over [y .. y + r] in O(log r) steps."""
-    out = arr.copy()
-    h = arr.shape[0]
-    if h <= 1 or r <= 0:
-        return out
-    step = 1
-    rem = r
-    while rem > 0:
-        d = min(step, rem)
-        if d < h:
-            tmp = out.copy()
-            np.minimum(tmp[:-d, :], out[d:, :], out=tmp[:-d, :])
-            out = tmp
-        rem -= d
-        step *= 2
-    return out
-
-
-def _cmin_cmax(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Fast uint8 channel-wise min and max (avoids slow NumPy axis=2 reductions)."""
-    r, g, b = p[:, :, 0], p[:, :, 1], p[:, :, 2]
-    return np.minimum(np.minimum(r, g), b), np.maximum(np.maximum(r, g), b)
-
-
-def _max_abs_diff_u8(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
-    """Fast uint8 channel-wise max(|p0 - p1|) without int16 3-channel allocation."""
-    r0, g0, b0 = p0[:, :, 0], p0[:, :, 1], p0[:, :, 2]
-    r1, g1, b1 = p1[:, :, 0], p1[:, :, 1], p1[:, :, 2]
-    dr = np.maximum(r0, r1) - np.minimum(r0, r1)
-    dg = np.maximum(g0, g1) - np.minimum(g0, g1)
-    db = np.maximum(b0, b1) - np.minimum(b0, b1)
-    return np.maximum(np.maximum(dr, dg), db)
-
-
-def _bt601_luma_u8(rgb: np.ndarray) -> np.ndarray:
-    """Compute integer BT.601 luma Y (uint8) from (H, W, 3) RGB uint8."""
-    return (
-        (
-            77 * rgb[:, :, 0].astype(np.uint16)
-            + 150 * rgb[:, :, 1].astype(np.uint16)
-            + 29 * rgb[:, :, 2].astype(np.uint16)
-            + 128
-        )
-        >> 8
-    ).astype(np.uint8)
-
-
-def _bilateral_luma_peak(y_u8: np.ndarray, r_c: int, dy_thresh: int) -> np.ndarray:
-    """True where pixel exceeds both horizontal OR both vertical local minima by >= dy_thresh.
-
-    Because each sliding minimum includes y_u8 itself, (y_u8 - min_dir) never underflows uint8.
-    """
-    h_peak = ((y_u8 - _min_dir_left(y_u8, r_c)) >= dy_thresh) & ((y_u8 - _min_dir_right(y_u8, r_c)) >= dy_thresh)
-    v_peak = ((y_u8 - _min_dir_up(y_u8, r_c)) >= dy_thresh) & ((y_u8 - _min_dir_down(y_u8, r_c)) >= dy_thresh)
-    return h_peak | v_peak
-
-
-def _mean_h_run_width(mask: np.ndarray) -> float:
-    """Mean horizontal run width (in grid pixels) of True runs inside mask."""
-    total_px = int(mask.sum())
-    if total_px == 0:
-        return 0.0
-    if mask.shape[1] <= 1:
-        return float(total_px)
-    starts = int(mask[:, 0].sum()) + int((mask[:, 1:] & (~mask[:, :-1])).sum())
-    return total_px / max(1, starts)
-
-
-def _is_valid_text_chunk(
-    sub_t: np.ndarray,
-    sby0: int,
-    max_band_h: int,
-    gs: float,
-    min_runs: int,
-    min_px: int,
-    min_aspect: float = 1.5,
-    min_med_runs: float = 2.0,
-    allow_p75_fallback: bool = True,
-    max_mrw_scale: float = 3.5,
-    max_mrw_cap: float = 99.0,
-    min_bh: int = 4,
-) -> Tuple[bool, int, int]:
-    """Validate single-line or 2-line subtitle chunk geometry on the detection grid.
-
-    Rejects foreground anime art (hands, sleeves, clothing folds) via four principled rules:
-      1. Top-ROI clipping: chunks touching the top edge of the bottom ROI (sby0 <= 2) enter
-         from the main frame rather than sitting as bottom subtitles.
-      2. Aspect & stroke-width bounds: text chunks are wider than tall and have thin glyph
-         strokes relative to resolution-normalized grid scale gs = (out_h / sub_step) / 360.
-      3. Consistent horizontal stroke density: active rows must carry sustained runs rather
-         than a 1-row fold spike.
-      4. Tall-band multi-line structure: chunks taller than one text line (> 32 * gs) must
-         exhibit true 2-line aspect (>= 2.5) and high stroke density (max_runs >= 10,
-         med_runs >= 4.0 or p75_runs >= 10.0).
-    """
-    sbh, bw = sub_t.shape
-    if sby0 <= 2 or sbh < min_bh or sbh > max_band_h * 2 + 16 or bw <= 1:
-        return False, 0, 0
-    sub_px = int(sub_t.sum())
-    if sub_px < min_px:
-        return False, 0, 0
-    asp = bw / float(sbh)
-    if asp < min_aspect:
-        return False, 0, 0
-    runs_t = (sub_t[:, 1:] & (~sub_t[:, :-1])).sum(axis=1)
-    max_r = int(runs_t.max())
-    if max_r < min_runs:
-        return False, 0, 0
-    r_act = sub_t.any(axis=1)
-    act_runs = runs_t[r_act]
-    if act_runs.size == 0:
-        return False, 0, 0
-    med_r = float(np.median(act_runs))
-    mean_r = float(act_runs.mean())
-    p75_r = float(np.percentile(act_runs, 75))
-    if mean_r < 1.8:
-        return False, 0, 0
-    if med_r < min_med_runs and (not allow_p75_fallback or p75_r < 6.0):
-        return False, 0, 0
-    max_single_h = int(round(32.0 * gs))
-    if sbh > max_single_h:
-        if asp < 2.5 or max_r < 10 or (med_r < 4.0 and p75_r < 10.0):
-            return False, 0, 0
-    if _mean_h_run_width(sub_t) > min(max_mrw_cap, max_mrw_scale * gs):
-        return False, 0, 0
-    return True, sub_px, max_r
-
-
-def _classify_sub_mode(
-    patch_h: np.ndarray,
-    core_h: np.ndarray,
-    added_frac: float = 0.0,
-) -> str:
-    """Classify subtitle as 'outlined' (classic solid black outline) vs 'soft' (outline-free/soft-shadow).
-
-    Crops strictly to core_h's tight bounding box (~0.15ms) and guarantees classic black-outlined
-    anime subtitles take the bit-identical 'outlined' path while outline-free and soft-bordered
-    subtitles use the dual-polarity 'soft' matte.
-    """
-    if added_frac >= 0.05:
-        return "soft"
-    ry = np.flatnonzero(core_h.any(axis=1))
-    if ry.size == 0:
-        return "soft"
-    cx = np.flatnonzero(core_h.any(axis=0))
-    if cx.size == 0:
-        return "soft"
-    h, w = core_h.shape
-    y0 = max(0, int(ry[0]) - 6)
-    y1 = min(h, int(ry[-1]) + 7)
-    x0 = max(0, int(cx[0]) - 6)
-    x1 = min(w, int(cx[-1]) + 7)
-
-    c_sub = core_h[y0:y1, x0:x1]
-    p_sub = patch_h[y0:y1, x0:x1, :]
-    _, cmax = _cmin_cmax(p_sub)
-    d1 = _dilate_box(c_sub, 1)
-    ring = _dilate_box(d1, 1) & (~d1)
-    if not ring.any():
-        ring = d1 & (~c_sub)
-    if not ring.any():
-        return "outlined"
-    if float((cmax[ring] < 55).mean()) < 0.65:
-        return "soft"
-    luma = _bt601_luma_u8(p_sub)
-    d3 = _dilate_box(d1, 2)
-    bg_ring = _dilate_box(d3, 2) & (~d3)
-    near_br = _dilate_box((luma >= 75) & bg_ring, 4)
-    r_br = ring & near_br
-    if int(r_br.sum()) >= 20 and float((cmax[r_br] < 55).mean()) < 0.65:
-        return "soft"
-    return "outlined"
-
-
-def _complete_same_band_soft(
-    f0: np.ndarray,
-    f1: Optional[np.ndarray],
-    core0: np.ndarray,
-    core1: Optional[np.ndarray],
-    y0: int,
-    y1: int,
-    x0: int,
-    x1: int,
-    out_h: int,
-) -> Tuple[np.ndarray, Optional[np.ndarray], float]:
-    """Stage 2a: Recover outline-free glyphs & Hungarian accents dropped by Path A inside the same band.
-
-    When a bright/gray moving object crosses part of an outline-free subtitle, Path A only detects
-    the half over darker background. This runs inside Path A's vertically-expanded text band rows
-    using white top-hat + bilateral local contrast + temporal staticity to recover missing clusters.
-    """
-    sub_step = 1 if out_h < 600 else 2
-    s = out_h / 720.0
-    core_u = (core0 | core1) if core1 is not None else core0
-    act_rows = np.flatnonzero(core_u.any(axis=1))
-    act_cols = np.flatnonzero(core_u.any(axis=0))
-    if act_rows.size == 0 or act_cols.size == 0:
-        return core0, core1, 0.0
-
-    roi_h = core_u.shape[0]
-    r_accent = max(4, int(round(6.0 * s / sub_step)))
-    by0 = max(0, int(act_rows[0]) - r_accent)
-    by1 = min(roi_h, int(act_rows[-1]) + r_accent + 1)
-    bh_pa = max(1, int(act_rows[-1]) - int(act_rows[0]) + 1)
-
-    p0 = f0[0, y0:y1:sub_step, x0:x1:sub_step, :][by0:by1, :, :]
-    cmin0, cmax0 = _cmin_cmax(p0)
-    ch0 = cmax0 - cmin0
-
-    paired = f1 is not None
-    w_th = 195 if paired else 205
-    ch_th = 36 if paired else 30
-    dy_th = 28 if paired else 38
-    r_blob = 4 if out_h >= 900 else 3
-    r_c = 6 if out_h >= 900 else 4
-
-    white0 = (cmin0 > w_th) & (ch0 < ch_th)
-    if int(white0.sum()) < 10:
-        return core0, core1, 0.0
-
-    cu_band = core_u[by0:by1, :]
-    if paired:
-        p1 = f1[0, y0:y1:sub_step, x0:x1:sub_step, :][by0:by1, :, :]
-        cmin1, cmax1 = _cmin_cmax(p1)
-        white1 = (cmin1 > w_th) & ((cmax1 - cmin1) < ch_th)
-        static_w = white0 & white1 & (_max_abs_diff_u8(p0, p1) <= 14)
-        c_both = (core0[by0:by1, :] & core1[by0:by1, :]) if core1 is not None else cu_band
-        # Fast exit on classic black-outlined subs where all static white strokes are already in core0 & core1
-        if int((static_w & (~c_both)).sum()) < 4:
-            return core0, core1, 0.0
-        big0 = _dilate_box(_erode_box(white0, r_blob), r_blob + 1)
-        big1 = _dilate_box(_erode_box(white1, r_blob), r_blob + 1)
-        static_thin = static_w & (~big0) & (~big1)
-        if int((static_thin & (~c_both)).sum()) < 4:
-            return core0, core1, 0.0
-        y0_l = _bt601_luma_u8(p0)
-        y1_l = _bt601_luma_u8(p1)
-        peak = static_thin & _bilateral_luma_peak(y0_l, r_c, dy_th) & _bilateral_luma_peak(y1_l, r_c, dy_th)
-        if not peak.any():
-            return core0, core1, 0.0
-        cand_all = static_thin & _dilate_box(peak, 2)
-    else:
-        if int((white0 & (~cu_band)).sum()) < 4:
-            return core0, core1, 0.0
-        big0 = _dilate_box(_erode_box(white0, r_blob), r_blob + 1)
-        thin0 = white0 & (~big0)
-        if int((thin0 & (~cu_band)).sum()) < 4:
-            return core0, core1, 0.0
-        y0_l = _bt601_luma_u8(p0)
-        peak = thin0 & _bilateral_luma_peak(y0_l, r_c, dy_th)
-        if not peak.any():
-            return core0, core1, 0.0
-        cand_all = thin0 & _dilate_box(peak, 1)
-
-    cand = cand_all & (~cu_band)
-
-    # Cross-frame recovery: when Path A kept a static letter in one frame but dropped it
-    # in the partner frame (e.g. moving gray cuff crossing the trailing letter/period),
-    # transfer those static-verified pixels into the partner frame.
-    xfer0 = np.zeros_like(cu_band)
-    xfer1 = np.zeros_like(cu_band)
-    if core1 is not None:
-        c0_b = core0[by0:by1, :]
-        c1_b = core1[by0:by1, :]
-        xfer0 = (c1_b & (~c0_b)) & cand_all
-        xfer1 = (c0_b & (~c1_b)) & cand_all
-
-    add_band = np.zeros_like(cu_band)
-    if cand.any():
-        y_pa = float(y0_l[cu_band].mean())
-        cidx = np.flatnonzero(cand.any(axis=0))
-        if cidx.size > 0:
-            csplits = np.flatnonzero(np.diff(cidx) > 28) + 1
-            max_gap = max(36, int(round(3.5 * bh_pa)))
-            pa_min_x, pa_max_x = int(act_cols[0]), int(act_cols[-1])
-
-            for cgrp in np.split(cidx, csplits):
-                cx0, cx1 = int(cgrp[0]), int(cgrp[-1]) + 1
-                sub_b = cand[:, cx0:cx1]
-                sub_px = int(sub_b.sum())
-                if sub_px < 4:
-                    continue
-
-                # Horizontal distance from this candidate cluster to Path A text
-                if cx1 < pa_min_x:
-                    dist = pa_min_x - cx1
-                elif cx0 > pa_max_x:
-                    dist = cx0 - pa_max_x
+    for axis, limit in ((1, out.shape[1]), (0, out.shape[0])):
+        step, rem = 1, r
+        while rem > 0 and limit > 1:
+            d = min(step, rem)
+            if d < limit:
+                tmp = out.copy()
+                if axis == 1:
+                    tmp[:, d:] |= out[:, :-d]
+                    tmp[:, :-d] |= out[:, d:]
                 else:
-                    dist = 0
-                if dist > max_gap:
-                    continue
-
-                y_vals = y0_l[:, cx0:cx1][sub_b]
-                ch_vals = ch0[:, cx0:cx1][sub_b]
-                if abs(float(y_vals.mean()) - y_pa) >= 25.0:
-                    continue
-                if float(np.percentile(ch_vals, 90)) >= 30.0:
-                    continue
-
-                sub_rows = np.flatnonzero(sub_b.any(axis=1))
-                sub_bh = int(sub_rows[-1]) - int(sub_rows[0]) + 1
-                sub_bw = cx1 - cx0
-                if sub_bh > bh_pa + 2 * r_accent:
-                    continue
-
-                # Overlapping/immediately adjacent pixels (accents, serifs, trailing punctuation)
-                if dist <= 10:
-                    if _mean_h_run_width(sub_b) <= 6.0:
-                        add_band[:, cx0:cx1] |= sub_b
-                    continue
-
-                # External missing word / phrase cluster on the same baseline
-                fill = sub_px / max(1, sub_bh * sub_bw)
-                runs = int((sub_b[:, 1:] & (~sub_b[:, :-1])).sum(axis=1).max()) if sub_bw > 1 else 0
-                min_ext_px = 14 if paired else 28
-                min_ext_runs = 2 if paired else 4
-                if (
-                    sub_px >= min_ext_px
-                    and runs >= min_ext_runs
-                    and 0.04 <= fill <= 0.55
-                    and _mean_h_run_width(sub_b) <= 5.5
-                ):
-                    add_band[:, cx0:cx1] |= sub_b
-
-    added_new = int(add_band.sum())
-    xfer_px = int(xfer0.sum()) + int(xfer1.sum())
-    if added_new == 0 and xfer_px == 0:
-        return core0, core1, 0.0
-
-    orig_px = max(1, int(core_u.sum()))
-    added_frac = (added_new + xfer_px) / float(orig_px)
-    out0 = core0.copy()
-    out0[by0:by1, :] |= add_band | xfer0
-    if core1 is not None:
-        out1: Optional[np.ndarray] = core1.copy()
-        out1[by0:by1, :] |= add_band | xfer1
-    else:
-        out1 = None
-    return out0, out1, added_frac
+                    tmp[d:, :] |= out[:-d, :]
+                    tmp[:-d, :] |= out[d:, :]
+                out = tmp
+            rem -= d
+            step *= 2
+    return out
 
 
-def detect_pair_soft_sub_core(
-    f0: np.ndarray,
-    f1: np.ndarray,
-    y0: int,
-    y1: int,
-    x0: int,
-    x1: int,
-    out_h: int,
-) -> Optional[np.ndarray]:
-    """Stage 2b: Standalone pairwise outline-free / soft-shadow subtitle detector.
+def _luma_f32(rgb: np.ndarray) -> np.ndarray:
+    return 0.299 * rgb[:, :, 0].astype(np.float32) + 0.587 * rgb[:, :, 1].astype(np.float32) + 0.114 * rgb[:, :, 2].astype(np.float32)
 
-    Runs only when Path A returned None. Combines white top-hat + bilateral local contrast
-    + temporal staticity + strict typography band filtering for zero false positives.
-    """
-    if y1 - y0 < 16 or x1 - x0 < 16:
-        return None
-    sub_step = 1 if out_h < 600 else 2
-    early_step = sub_step * 2
 
-    # Ultra-fast coarse-grid white check (~0.03ms exit on dark/non-white scenes)
-    pq0 = f0[0, y0:y1:early_step, x0:x1:early_step, :]
-    if not ((pq0[:, :, 0] > 200) & (pq0[:, :, 1] > 200) & (pq0[:, :, 2] > 200)).any():
-        return None
-    pq1 = f1[0, y0:y1:early_step, x0:x1:early_step, :]
-    if not ((pq1[:, :, 0] > 200) & (pq1[:, :, 1] > 200) & (pq1[:, :, 2] > 200)).any():
-        return None
+def _max_abs_diff_u8(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    d0 = np.abs(a[:, :, 0].astype(np.int16) - b[:, :, 0].astype(np.int16))
+    d1 = np.abs(a[:, :, 1].astype(np.int16) - b[:, :, 1].astype(np.int16))
+    d2 = np.abs(a[:, :, 2].astype(np.int16) - b[:, :, 2].astype(np.int16))
+    return np.maximum(np.maximum(d0, d1), d2).astype(np.uint8)
 
-    p0 = f0[0, y0:y1:sub_step, x0:x1:sub_step, :]
-    p1 = f1[0, y0:y1:sub_step, x0:x1:sub_step, :]
-    cmin0, cmax0 = _cmin_cmax(p0)
-    ch0 = cmax0 - cmin0
-    white0 = (cmin0 > 200) & (ch0 < 34)
-    if int(white0.sum()) < 35:
-        return None
-    cmin1, cmax1 = _cmin_cmax(p1)
-    white1 = (cmin1 > 200) & ((cmax1 - cmin1) < 34)
-    if int(white1.sum()) < 35:
-        return None
 
-    dt = _max_abs_diff_u8(p0, p1)
-    static_w = white0 & white1 & (dt <= 14)
-    if int(static_w.sum()) < 35:
-        return None
+def _box_iou(a: DetBox, b: DetBox) -> Tuple[float, float]:
+    iy0, iy1 = max(a.y0, b.y0), min(a.y1, b.y1)
+    ix0, ix1 = max(a.x0, b.x0), min(a.x1, b.x1)
+    if iy1 <= iy0 or ix1 <= ix0:
+        return 0.0, 0.0
+    inter = float((iy1 - iy0) * (ix1 - ix0))
+    aa = float(max(1, (a.y1 - a.y0) * (a.x1 - a.x0)))
+    ab = float(max(1, (b.y1 - b.y0) * (b.x1 - b.x0)))
+    return inter / max(1.0, aa + ab - inter), inter / min(aa, ab)
 
-    r_blob = 4 if out_h >= 900 else 3
-    big0 = _dilate_box(_erode_box(white0, r_blob), r_blob + 1)
-    big1 = _dilate_box(_erode_box(white1, r_blob), r_blob + 1)
-    thin0 = white0 & (~big0)
-    thin1 = white1 & (~big1)
-    thin = static_w & thin0 & thin1
-    if int(thin.sum()) < 35:
-        return None
 
-    y0_l = _bt601_luma_u8(p0)
-    y1_l = _bt601_luma_u8(p1)
-    r_c = 6 if out_h >= 900 else 4
-    peak = thin & _bilateral_luma_peak(y0_l, r_c, 28) & _bilateral_luma_peak(y1_l, r_c, 28)
-    if int(peak.sum()) < 25:
-        return None
-    core = thin & _dilate_box(peak, 2)
+def _merge_boxes(boxes: List[DetBox], carried: bool = False) -> DetBox:
+    return DetBox(
+        min(b.y0 for b in boxes), max(b.y1 for b in boxes), min(b.x0 for b in boxes), max(b.x1 for b in boxes),
+        min(b.ky0 for b in boxes), max(b.ky1 for b in boxes), min(b.kx0 for b in boxes), max(b.kx1 for b in boxes),
+        max(b.peak for b in boxes),
+        carried=carried,
+    )
 
-    idx = np.flatnonzero(core.any(axis=1))
-    if idx.size == 0:
-        return None
-    splits = np.flatnonzero(np.diff(idx) > 6) + 1
-    out_core = np.zeros_like(core)
-    max_band_h = 46 if out_h >= 900 else 34
-    min_px = 45 if out_h >= 600 else 30
-    gs = (out_h / float(sub_step)) / 360.0
-    kept_any = False
 
-    for grp in np.split(idx, splits):
-        by0, by1 = int(grp[0]), int(grp[-1]) + 1
-        if by1 - by0 < 5:
+def _box_pixel_match(f0: np.ndarray, f1: np.ndarray, box: DetBox, roi_y0: int, roi_x0: int) -> Tuple[float, float, float, float, float]:
+    """Return (ncc, grad_ncc, static_frac, median_luma_diff, abs_mean_shift) inside box kernel."""
+    ky0, ky1 = roi_y0 + box.ky0, roi_y0 + box.ky1
+    kx0, kx1 = roi_x0 + box.kx0, roi_x0 + box.kx1
+    step = 2 if (kx1 - kx0) >= 80 else 1
+    p0, p1 = f0[0, ky0:ky1:step, kx0:kx1:step, :], f1[0, ky0:ky1:step, kx0:kx1:step, :]
+    if p0.size == 0 or p1.shape != p0.shape:
+        return 0.0, 0.0, 0.0, 255.0, 0.0
+    y0, y1 = _luma_f32(p0), _luma_f32(p1)
+    y0m, y1m = y0 - float(y0.mean()), y1 - float(y1.mean())
+    denom = math.sqrt(float((y0m * y0m).sum() * (y1m * y1m).sum()))
+    ncc = float((y0m * y1m).sum()) / denom if denom > 1e-2 else 0.0
+    gncc = 0.0
+    if y0.shape[1] >= 3:
+        g0, g1 = y0[:, 1:] - y0[:, :-1], y1[:, 1:] - y1[:, :-1]
+        gden = math.sqrt(float((g0 * g0).sum() * (g1 * g1).sum()))
+        if gden > 1e-2:
+            gncc = float((g0 * g1).sum()) / gden
+    dy = y1 - y0
+    return ncc, gncc, float((_max_abs_diff_u8(p0, p1) <= 18).mean()), float(np.median(np.abs(dy))), abs(float(dy.mean()))
+
+
+def _is_same_text_content(ncc: float, gncc: float) -> bool:
+    """True when luma+stroke-gradient correlation confirms identical text content."""
+    return (ncc >= 0.58 and gncc >= 0.38) or (gncc >= 0.62)
+
+
+def _extract_det_boxes(prob: np.ndarray, roi_u8: np.ndarray, roi_h: int, roi_w: int, out_h: int) -> List[DetBox]:
+    """Extract horizontal text boxes from DBNet prob [192, 960] with asymmetric unclip."""
+    mask = prob >= 0.30
+    if not mask.any():
+        return []
+    sy_scale, sx_scale, s = float(roi_h) / float(prob.shape[0]), float(roi_w) / float(prob.shape[1]), out_h / 720.0
+    min_w = max(36, int(round(0.04 * roi_w)))
+    roi_rgb = roi_u8[0]
+    ys = np.flatnonzero(mask.any(axis=1))
+    boxes: List[DetBox] = []
+    for ygrp in np.split(ys, np.flatnonzero(np.diff(ys) > 2) + 1):
+        dy0, dy1 = int(ygrp[0]), int(ygrp[-1]) + 1
+        band = mask[dy0:dy1, :]
+        xs = np.flatnonzero(band.any(axis=0))
+        if not xs.size:
             continue
-        band = core[by0:by1, :]
-        cidx = np.flatnonzero(band.any(axis=0))
-        if cidx.size == 0:
-            continue
-        for cgrp in np.split(cidx, np.flatnonzero(np.diff(cidx) > 28) + 1):
-            cx0, cx1 = int(cgrp[0]), int(cgrp[-1]) + 1
-            bw = cx1 - cx0
-            sub_b = band[:, cx0:cx1]
-            sy = np.flatnonzero(sub_b.any(axis=1))
-            if sy.size == 0:
+        gap_x = max(14, int(round(2.6 * (dy1 - dy0))))
+        for xgrp in np.split(xs, np.flatnonzero(np.diff(xs) > gap_x) + 1):
+            dx0, dx1 = int(xgrp[0]), int(xgrp[-1]) + 1
+            sub_y = np.flatnonzero(band[:, dx0:dx1].any(axis=1))
+            if not sub_y.size:
                 continue
-            sby0, sby1 = by0 + int(sy[0]), by0 + int(sy[-1]) + 1
-            sbh = sby1 - sby0
-            sub_t = core[sby0:sby1, cx0:cx1]
-            ok, sub_px, _ = _is_valid_text_chunk(
-                sub_t,
-                sby0,
-                max_band_h=max_band_h,
-                gs=gs,
-                min_runs=5,
-                min_px=min_px,
-                min_aspect=1.8,
-                min_med_runs=2.0,
-                allow_p75_fallback=False,
-                max_mrw_scale=3.5,
-                max_mrw_cap=5.5,
-                min_bh=5,
-            )
-            if not ok:
+            ky0_d, ky1_d = dy0 + int(sub_y[0]), dy0 + int(sub_y[-1]) + 1
+            peak = float(prob[ky0_d:ky1_d, dx0:dx1].max())
+            if peak < 0.60:
                 continue
-            fill = sub_px / float(sbh * bw)
-            if not (0.05 <= fill <= 0.48):
+            ky0, ky1 = max(0, int(math.floor(ky0_d * sy_scale))), min(roi_h, int(math.ceil(ky1_d * sy_scale)))
+            kx0, kx1 = max(0, int(math.floor(dx0 * sx_scale))), min(roi_w, int(math.ceil(dx1 * sx_scale)))
+            bh, bw = max(1, ky1 - ky0), max(1, kx1 - kx0)
+            kh_rel = bh / float(out_h)
+            if bw < min_w or (bw / float(bh)) < 2.0 or kh_rel > 0.085:
                 continue
-            yv = y0_l[sby0:sby1, cx0:cx1][sub_t]
-            chv = ch0[sby0:sby1, cx0:cx1][sub_t]
-            dtv = dt[sby0:sby1, cx0:cx1][sub_t]
-            if float(yv.mean()) < 210.0 or float(yv.std()) >= 24.0:
+            patch = roi_rgb[ky0:ky1, kx0:kx1, :].astype(np.int16)
+            if patch.shape[0] < 2 or patch.shape[1] < 4:
                 continue
-            if float(np.percentile(chv, 90)) >= 26.0 or float(np.median(dtv)) > 5.0:
+            gx_hi = np.abs(patch[:, 1:, :] - patch[:, :-1, :]).max(axis=2) >= 18
+            gx_frac = float(gx_hi.mean())
+            if gx_frac < 0.045 or float(gx_hi.sum(axis=1).mean()) < 4.0 or (kh_rel > 0.058 and gx_frac < 0.14):
                 continue
-            t0_box = thin0[sby0:sby1, cx0:cx1]
-            t1_box = thin1[sby0:sby1, cx0:cx1]
-            iou = int((t0_box & t1_box).sum()) / max(1, int((t0_box | t1_box).sum()))
-            if iou < 0.70:
-                continue
-            out_core[sby0:sby1, cx0:cx1] |= sub_t
-            kept_any = True
+            nom_h = int(round(20.0 * s))
+            excess = max(0, bh - nom_h)
+            pt = max(max(4, int(round(0.35 * bh))), min(max(int(round(0.68 * bh)), int(round(13.5 * s))), int(round(15.0 * s)) - int(round(0.65 * excess))))
+            pb = max(max(4, int(round(0.35 * bh))), min(max(int(round(0.62 * bh)), int(round(14.0 * s))), int(round(16.0 * s)) - int(round(0.40 * excess))))
+            px = max(6, min(int(round(0.90 * bh)), int(round(30.0 * s))))
+            boxes.append(DetBox(max(0, ky0 - pt), min(roi_h, ky1 + pb), max(0, kx0 - px), min(roi_w, kx1 + px), ky0, ky1, kx0, kx1, peak))
 
-    return out_core if kept_any else None
-
-
-def detect_single_frame_soft_strict(
-    frame_u8: np.ndarray,
-    y0: int,
-    y1: int,
-    x0: int,
-    x1: int,
-    out_h: int,
-) -> Optional[np.ndarray]:
-    """Strict single-frame outline-free detector for appear-frame transitions only."""
-    if y1 - y0 < 16 or x1 - x0 < 16:
-        return None
-    sub_step = 1 if out_h < 600 else 2
-    early_step = sub_step * 2
-    pq = frame_u8[0, y0:y1:early_step, x0:x1:early_step, :]
-    if not ((pq[:, :, 0] > 215) & (pq[:, :, 1] > 215) & (pq[:, :, 2] > 215)).any():
-        return None
-
-    p = frame_u8[0, y0:y1:sub_step, x0:x1:sub_step, :]
-    cmin, cmax = _cmin_cmax(p)
-    ch = cmax - cmin
-    white = (cmin > 212) & (ch < 26)
-    if int(white.sum()) < 60:
-        return None
-    r_blob = 4 if out_h >= 900 else 3
-    thin = white & (~_dilate_box(_erode_box(white, r_blob), r_blob + 1))
-    if int(thin.sum()) < 60:
-        return None
-
-    yl = _bt601_luma_u8(p)
-    r_c = 6 if out_h >= 900 else 4
-    peak = thin & _bilateral_luma_peak(yl, r_c, 36)
-    if int(peak.sum()) < 50:
-        return None
-    core = thin & _dilate_box(peak, 2)
-
-    idx = np.flatnonzero(core.any(axis=1))
-    if idx.size == 0:
-        return None
-    out_core = np.zeros_like(core)
-    max_band_h = 46 if out_h >= 900 else 34
-    gs = (out_h / float(sub_step)) / 360.0
-    kept_any = False
-    for grp in np.split(idx, np.flatnonzero(np.diff(idx) > 6) + 1):
-        by0, by1 = int(grp[0]), int(grp[-1]) + 1
-        if by1 - by0 < 6:
-            continue
-        band = core[by0:by1, :]
-        cidx = np.flatnonzero(band.any(axis=0))
-        if cidx.size == 0:
-            continue
-        for cgrp in np.split(cidx, np.flatnonzero(np.diff(cidx) > 28) + 1):
-            cx0, cx1 = int(cgrp[0]), int(cgrp[-1]) + 1
-            bw = cx1 - cx0
-            sub_b = band[:, cx0:cx1]
-            sy = np.flatnonzero(sub_b.any(axis=1))
-            if sy.size == 0:
-                continue
-            sby0, sby1 = by0 + int(sy[0]), by0 + int(sy[-1]) + 1
-            sbh = sby1 - sby0
-            sub_t = core[sby0:sby1, cx0:cx1]
-            ok, sub_px, _ = _is_valid_text_chunk(
-                sub_t,
-                sby0,
-                max_band_h=max_band_h,
-                gs=gs,
-                min_runs=7,
-                min_px=80,
-                min_aspect=2.5,
-                min_med_runs=3.0,
-                allow_p75_fallback=False,
-                max_mrw_scale=3.3,
-                max_mrw_cap=5.0,
-                min_bh=6,
-            )
-            if not ok:
-                continue
-            fill = sub_px / float(sbh * bw)
-            if not (0.06 <= fill <= 0.44):
-                continue
-            yv = yl[sby0:sby1, cx0:cx1][sub_t]
-            chv = ch[sby0:sby1, cx0:cx1][sub_t]
-            if float(yv.mean()) < 225.0 or float(yv.std()) >= 16.0:
-                continue
-            if float(np.percentile(chv, 90)) >= 20.0:
-                continue
-            out_core[sby0:sby1, cx0:cx1] |= sub_t
-            kept_any = True
-    return out_core if kept_any else None
+    # Preserve clean background strip between stacked 2-line subtitle boxes
+    if len(boxes) >= 2:
+        boxes.sort(key=lambda b: b.ky0)
+        for i in range(len(boxes) - 1):
+            a, b = boxes[i], boxes[i + 1]
+            if a.ky1 < b.ky0 and min(a.x1, b.x1) > max(a.x0, b.x0) and a.y1 >= b.y0 - 2:
+                ym = (a.ky1 + b.ky0) // 2
+                boxes[i] = DetBox(a.y0, min(a.y1, ym - 1), a.x0, a.x1, a.ky0, a.ky1, a.kx0, a.kx1, a.peak)
+                boxes[i + 1] = DetBox(max(b.y0, ym + 1), b.y1, b.x0, b.x1, b.ky0, b.ky1, b.kx0, b.kx1, b.peak)
+    return boxes
 
 
-def detect_single_frame_sub_core(
-    frame_u8: np.ndarray,
-    y0: int,
-    y1: int,
-    x0: int,
-    x1: int,
-    out_h: int,
-    strict: bool = False,
-) -> RawSubResult:
-    """Zero-false-positive, high-recall single-frame 2-line outlined subtitle detector.
+class _OpenVINOTextDetector:
+    """Fused OpenVINO PP-OCRv5_mobile_det ROI detector (uint8 NHWC -> BGR -> norm -> DBNet)."""
 
-    Returns (core_h, dark_shadow_h, bands) on detection-grid ROI coordinates
-    (stride 2 for out_h >= 600, stride 1 for out_h < 600), or (None, None, []).
-    """
-    if y1 - y0 < 16 or x1 - x0 < 16:
-        return None, None, []
+    def __init__(self, model_path: str, device: str) -> None:
+        self.model_path, self.device = model_path, device
+        self._core = self._req = None
+        self._shape: Tuple[int, int] = (0, 0)
+        self._disabled = False
 
-    sub_step = 1 if out_h < 600 else 2
-    early_step = sub_step * 2
+    def _ensure_compiled(self, roi_h: int, roi_w: int) -> bool:
+        if self._disabled:
+            return False
+        if self._req is not None and self._shape == (roi_h, roi_w):
+            return True
+        if not os.path.isfile(self.model_path):
+            sys.stderr.write(f"Neural text detector not found at {self.model_path}; hardsub guard disabled.\n")
+            self._disabled = True
+            return False
+        try:
+            import openvino as ov
+            from openvino import opset13 as ops
 
-    # 0. Ultra-fast coarse-grid early exit (~0.03ms on non-white scenes)
-    pq = frame_u8[0, y0:y1:early_step, x0:x1:early_step, :]
-    if not ((pq[:, :, 0] > 205) & (pq[:, :, 1] > 205) & (pq[:, :, 2] > 205)).any():
-        return None, None, []
+            if self._core is None:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                self._core = ov.Core()
+                self._core.set_property({"CACHE_DIR": CACHE_DIR})
+            base = self._core.read_model(self.model_path)
+            base.reshape({base.inputs[0]: [1, 3, _DET_H, _DET_W]})
 
-    patch_h = frame_u8[0, y0:y1:sub_step, x0:x1:sub_step, :]
-    r, g, b = patch_h[:, :, 0], patch_h[:, :, 1], patch_h[:, :, 2]
-    cmin = np.minimum(np.minimum(r, g), b)
-    cmax = np.maximum(np.maximum(r, g), b)
-    chroma = cmax - cmin
+            roi_u8 = ops.parameter([1, roi_h, roi_w, 3], np.uint8, name="roi_u8")
+            x = ops.transpose(ops.convert(roi_u8, "f32"), ops.constant(np.array([0, 3, 1, 2], dtype=np.int64)))
+            # PP-OCRv5_mobile_det expects BGR channel order
+            x = ops.gather(x, ops.constant(np.array([2, 1, 0], dtype=np.int64)), ops.constant(np.array(1, dtype=np.int64)))
+            if roi_h != _DET_H or roi_w != _DET_W:
+                x = ops.interpolate(
+                    x, ops.constant(np.array([_DET_H, _DET_W], dtype=np.int64)),
+                    mode="linear", shape_calculation_mode="sizes",
+                    axes=ops.constant(np.array([2, 3], dtype=np.int64)),
+                    coordinate_transformation_mode="half_pixel",
+                )
+            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+            std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+            x_norm = ops.add(ops.multiply(x, ops.constant((1.0 / (255.0 * std)).astype(np.float32))), ops.constant((-mean / std).astype(np.float32)))
+            for target in list(base.inputs[0].get_node().output(0).get_target_inputs()):
+                target.replace_source_output(x_norm.output(0))
 
-    w_th = 212 if strict else 205
-    ch_th = 34 if strict else 40
-    d_th = 85 if strict else 90
+            model = ov.Model([base.outputs[0].get_node().input_value(0)], [roi_u8], f"ppocrv5_det_bgr_{roi_w}x{roi_h}_to_{_DET_W}x{_DET_H}")
+            model.validate_nodes_and_infer_types()
+            props: Dict[str, object] = {"PERFORMANCE_HINT": "LATENCY"}
+            if self.device.upper().startswith("CPU"):
+                props["INFERENCE_NUM_THREADS"] = 4
+            elif self.device.upper().startswith("GPU"):
+                props["INFERENCE_PRECISION_HINT"] = "f16"
+            self._req = self._core.compile_model(model, self.device, props).create_infer_request()
+            self._shape = (roi_h, roi_w)
+            return True
+        except Exception as exc:
+            sys.stderr.write(f"Neural text detector disabled ({exc})\n")
+            self._disabled = True
+            return False
 
-    white = (cmin > w_th) & (chroma < ch_th)
-    if int(white.sum()) < 25:
-        return None, None, []
-    dark = cmax < d_th
-    if int(dark.sum()) < 40:
-        return None, None, []
-
-    # 1. Eliminate large solid white surfaces (bright foreground cloth, snow, sky, clouds)
-    r_blob = 4 if out_h >= 900 else 3
-    big_white = _dilate_box(_erode_box(white, r_blob), r_blob + 1)
-    thin_white = white & (~big_white)
-    if int(thin_white.sum()) < 25:
-        return None, None, []
-
-    # 2. Double-sided dark outline bracketing (sandwich seed) + local stroke recovery
-    r_sand = 6 if out_h >= 900 else 4
-    h_sand = _dilate_dir_left(dark, r_sand) & _dilate_dir_right(dark, r_sand)
-    v_sand = _dilate_dir_up(dark, r_sand) & _dilate_dir_down(dark, r_sand)
-    seed = thin_white & (h_sand | v_sand)
-    if int(seed.sum()) < 20:
-        return None, None, []
-    near_dark = _dilate_box(dark, 4 if out_h >= 900 else 3)
-    core = thin_white & _dilate_box(seed, 3) & near_dark
-
-    # 3. Horizontal text-band segmentation + isolated-speck rejection
-    idx = np.flatnonzero(core.any(axis=1))
-    if idx.size == 0:
-        return None, None, []
-    splits = np.flatnonzero(np.diff(idx) > 6) + 1
-    groups = np.split(idx, splits)
-
-    out_core = np.zeros_like(core)
-    kept_bands: List[Tuple[int, int, int, int]] = []
-    min_runs = 5 if strict else 3
-    min_px = 60 if strict else 30
-    max_band_h = 52 if out_h >= 900 else 38
-    gs = (out_h / float(sub_step)) / 360.0
-
-    for grp in groups:
-        by0, by1 = int(grp[0]), int(grp[-1]) + 1
-        if by1 - by0 < 4:
-            continue
-        band = core[by0:by1, :]
-        runs_per_row = (band[:, 1:] & (~band[:, :-1])).sum(axis=1)
-        if int(runs_per_row.max()) < min_runs or int(band.sum()) < min_px:
-            continue
-        cidx = np.flatnonzero(band.any(axis=0))
-        csplits = np.flatnonzero(np.diff(cidx) > 28) + 1
-        band_clean = np.zeros_like(band)
-        valid_any = False
-        band_max_runs = 0
-        for cgrp in np.split(cidx, csplits):
-            cx0, cx1 = int(cgrp[0]), int(cgrp[-1]) + 1
-            sub_b = band[:, cx0:cx1]
-            sy = np.flatnonzero(sub_b.any(axis=1))
-            if sy.size == 0:
-                continue
-            sby0, sby1 = by0 + int(sy[0]), by0 + int(sy[-1]) + 1
-            sub_t = core[sby0:sby1, cx0:cx1]
-            ok, _, sub_runs = _is_valid_text_chunk(
-                sub_t,
-                sby0,
-                max_band_h=max_band_h,
-                gs=gs,
-                min_runs=min_runs,
-                min_px=min_px,
-                min_aspect=1.5,
-                min_med_runs=2.0,
-                allow_p75_fallback=True,
-                max_mrw_scale=3.5,
-                min_bh=4,
-            )
-            if ok:
-                band_clean[sby0 - by0 : sby1 - by0, cx0:cx1] |= sub_t
-                valid_any = True
-                if sub_runs > band_max_runs:
-                    band_max_runs = sub_runs
-        if valid_any:
-            out_core[by0:by1, :] |= band_clean
-            ky = np.flatnonzero(band_clean.any(axis=1))
-            kept_bands.append((by0 + int(ky[0]), by0 + int(ky[-1]) + 1, int(band_clean.sum()), band_max_runs))
-
-    if not kept_bands:
-        return None, None, []
-    dark_shadow = cmax < 85
-    return out_core, dark_shadow, kept_bands
+    def infer(self, roi_u8: np.ndarray) -> Optional[np.ndarray]:
+        if not self._ensure_compiled(roi_u8.shape[1], roi_u8.shape[2]):
+            return None
+        try:
+            self._req.infer({0: roi_u8})
+            return np.array(self._req.get_output_tensor(0).data[0, 0], dtype=np.float32, copy=True)
+        except Exception as exc:
+            sys.stderr.write(f"Neural text detector runtime error; hardsub guard disabled ({exc})\n")
+            self._disabled = True
+            self._req = None
+            return None
 
 
-def prepare_clean_subtitle_frame(
-    frame_u8: np.ndarray,
-    core_h: np.ndarray,
-    dark_shadow_h: Optional[np.ndarray],
-    y0: int,
-    y1: int,
-    x0: int,
-    x1: int,
-    out_h: int,
-    out_w: int,
-    mode: str = "outlined",
-    version: int = 1,
-) -> Tuple[np.ndarray, np.ndarray, Optional[PreparedSub]]:
-    """Steps 1-3: Full-res geodesic core + punctuation recovery, thickness-adaptive shell
-    (mode='outlined') or razor-tight dual-polarity matte (mode='soft'), phase-exact half-res
-    sparse IDW + 4-pass Jacobi clean plate, scalar-luma alpha matte, and GPU Formula B mask.
-    """
-    _ = dark_shadow_h  # Full-res outline/shadow shell is extracted directly at native resolution
-    s = out_h / 720.0
-    sub_step = 1 if out_h < 600 else 2
-    is_soft = mode == "soft"
-
-    ry_h = np.flatnonzero(core_h.any(axis=1))
-    cx_h = np.flatnonzero(core_h.any(axis=0))
-    if ry_h.size == 0 or cx_h.size == 0:
-        return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
-
-    # Step 1: Tight resolution-scaled bbox (extra horizontal pad for trailing em-dash / punctuation;
-    # extra vertical pad in soft mode for tall Hungarian diacritics)
-    pad_y_h = max(10, int(round(10 * s))) if is_soft else max(8, int(round(8 * s)))
-    pad_x_h = max(22, int(round(24 * s)))
-    by0 = max(0, int(ry_h[0]) - pad_y_h)
-    by1 = min(core_h.shape[0], (out_h - y0) // sub_step, int(ry_h[-1]) + pad_y_h + 1)
-    bx0 = max(0, int(cx_h[0]) - pad_x_h)
-    bx1 = min(core_h.shape[1], (out_w - x0) // sub_step, int(cx_h[-1]) + pad_x_h + 1)
-    if by1 <= by0 or bx1 <= bx0:
-        return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
-
-    if sub_step == 2:
-        fy0 = (y0 + by0 * 2) & ~1
-        fy1 = (y0 + by1 * 2) & ~1
-        fx0 = (x0 + bx0 * 2) & ~1
-        fx1 = (x0 + bx1 * 2) & ~1
-    else:
-        fy0 = max(y0, (y0 + by0) & ~1)
-        fy1 = min(y0 + core_h.shape[0], out_h, (y0 + by1 + 1) & ~1) & ~1
-        fx0 = max(x0, (x0 + bx0) & ~1)
-        fx1 = min(x0 + core_h.shape[1], out_w, (x0 + bx1 + 1) & ~1) & ~1
-    bh, bw = fy1 - fy0, fx1 - fx0
+def _inpaint_half_res(fp: np.ndarray, mask_f: np.ndarray) -> np.ndarray:
+    """Fast half-res 4-directional inverse-distance-squared IDW + 4-pass Jacobi diffusion."""
+    bh, bw = mask_f.shape
     h_h, w_h = bh >> 1, bw >> 1
-    if h_h <= 0 or w_h <= 0:
-        return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
-
-    fp = frame_u8[0, fy0:fy1, fx0:fx1, :]
-    r_f, g_f, b_f = fp[:, :, 0], fp[:, :, 1], fp[:, :, 2]
-    cmin = np.minimum(np.minimum(r_f, g_f), b_f)
-    cmax = np.maximum(np.maximum(r_f, g_f), b_f)
-    chroma = cmax - cmin
-
-    if sub_step == 2:
-        core_up = np.repeat(np.repeat(core_h[by0 : by0 + h_h, bx0 : bx0 + w_h], 2, axis=0), 2, axis=1)
-    else:
-        core_up = core_h[fy0 - y0 : fy1 - y0, fx0 - x0 : fx1 - x0]
-
-    if is_soft:
-        white_f = (cmin > 175) & (chroma < 48)
-        r_blob_f = max(5, int(round(5 * s))) if out_h >= 720 else max(3, int(round(5 * s)))
-        big_white_f = _dilate_box(_erode_box(white_f, r_blob_f), r_blob_f + 2)
-        thin_white_f = white_f & (~big_white_f)
-
-        core_f = core_up & thin_white_f
-        n_geo = max(3, int(round(3 * s)))
-        for _ in range(n_geo):
-            core_f = _dilate_box(core_f, 1) & thin_white_f
-
-        # Soft diacritic & punctuation recovery (accents, dots, commas, em-dashes) without dark_95
-        r_up_f = max(12, int(round(12 * s)))
-        r_dn_f = max(5, int(round(5 * s)))
-        r_near_h = max(36, int(round(36 * s))) if out_h >= 720 else max(16, int(round(36 * s)))
-        band_rows = (_dilate_dir_down(core_up, r_up_f) | _dilate_dir_up(core_up, r_dn_f)).any(axis=1)[:, None]
-        near_text = _dilate_1d_h(_dilate_dir_down(core_up, r_up_f) | _dilate_dir_up(core_up, r_dn_f), r_near_h) & band_rows
-        cand_punct = (cmin > 185) & (chroma < 42) & (~core_f) & (~big_white_f) & near_text
-        if cand_punct.any():
-            y_f_u8 = _bt601_luma_u8(fp)
-            r_cf = max(6, int(round(8 * s)))
-            cand_punct &= _bilateral_luma_peak(y_f_u8, r_cf, 24)
-            if cand_punct.any():
-                punct_grow = cand_punct
-                for _ in range(2):
-                    punct_grow = _dilate_box(punct_grow, 1) & thin_white_f
-                core_f |= punct_grow
-
-        if not core_f.any():
-            return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
-
-        # Razor-tight soft clean-plate mask (NEVER chases dark_95 background features!)
-        r_aa = max(1, int(round(1.5 * s)))
-        r_sh = max(2, int(round(2.0 * s)))
-        r_inp = max(3, int(round(3.0 * s)))
-        m_inpaint = _dilate_box(core_f, r_inp)
-        valid_f = ~_dilate_box(m_inpaint, max(1, int(round(1.0 * s))))
-        m_glyph = (_erode_box(core_f, 1) & (cmin > 205)) | (core_f & (cmin > 225) & (chroma < 32))
-        if not m_glyph.any():
-            m_glyph = core_f
-        m_ol_min = m_glyph  # unused in soft mode
-        dark_95 = cmax < 95  # unused in soft mode
-    else:
-        white_f = (cmin > 180) & (chroma < 48)
-        dark_95 = cmax < 95
-
-        # Full-res geodesic dilation inside white_f (and dark-outline-bracketed subpixel strokes <720p)
-        core_f = core_up & white_f
-        if out_h >= 720:
-            n_geo = max(2, int(round(2 * s)))
-            for _ in range(n_geo):
-                core_f = _dilate_box(core_f, 1) & white_f
-        else:
-            dark_ol = cmax < 45
-            sub_sand = (
-                (_dilate_dir_left(dark_ol, 3) & _dilate_dir_right(dark_ol, 3))
-                | (_dilate_dir_up(dark_ol, 3) & _dilate_dir_down(dark_ol, 3))
-            )
-            white_sub = white_f | ((cmin > 130) & (chroma < 48) & sub_sand)
-            for _ in range(6):
-                core_f = _dilate_box(core_f, 1) & white_sub
-
-        # Thin punctuation / em-dash / accent recovery (handles 2px-tall subpixel horizontal strokes
-        # skipped by half-res [::2,::2] sampling without picking up bright background surfaces)
-        if out_h >= 720:
-            r_band_v = max(4, int(round(4 * s)))
-            r_near_v = max(8, int(round(8 * s)))
-            r_near_h = max(36, int(round(36 * s)))
-            r_v = max(4, int(round(5 * s)))
-            r_v_touch = max(2, int(round(2 * s)))
-            r_h = max(28, int(round(32 * s)))
-            r_blob_f = max(5, int(round(5 * s)))
-        else:
-            r_band_v = max(2, int(round(4 * s)))
-            r_near_v = max(4, int(round(8 * s)))
-            r_near_h = max(16, int(round(36 * s)))
-            r_v = max(3, int(round(5 * s)))
-            r_v_touch = max(1, int(round(2 * s)))
-            r_h = max(14, int(round(32 * s)))
-            r_blob_f = max(3, int(round(5 * s)))
-
-        band_rows = _dilate_1d_v(core_up, r_band_v).any(axis=1)[:, None]
-        near_text = (
-            _dilate_1d_h(_dilate_1d_v(core_up, r_near_v), r_near_h)
-            & band_rows
-        )
-        if out_h >= 720:
-            cand_punct = (cmin > 185) & (chroma < 45) & (~core_f) & near_text
-        else:
-            cand_punct = (
-                (((cmin > 185) & (chroma < 45)) | ((cmin > 140) & (chroma < 45) & sub_sand))
-                & (~core_f)
-                & near_text
-            )
-        if cand_punct.any():
-            v_brack = (
-                _dilate_dir_up(dark_95, r_v)
-                & _dilate_dir_down(dark_95, r_v)
-                & _dilate_1d_v(dark_95, r_v_touch)
-            )
-            if out_h >= 720:
-                cand_punct &= v_brack
-            else:
-                cand_punct &= v_brack | sub_sand
-            if cand_punct.any():
-                h_brack = _dilate_dir_left(dark_95, r_h) & _dilate_dir_right(dark_95, r_h)
-                cand_punct &= h_brack
-                if cand_punct.any():
-                    big_white_f = _dilate_box(_erode_box(white_f, r_blob_f), r_blob_f + 2)
-                    white_punct = cand_punct & (~big_white_f)
-                    if white_punct.any():
-                        punct_grow = white_punct
-                        grow_mask = white_f if out_h >= 720 else white_sub
-                        grow_steps = 2 if out_h >= 720 else 4
-                        for _ in range(grow_steps):
-                            punct_grow = _dilate_box(punct_grow, 1) & grow_mask & (~big_white_f)
-                        core_f |= punct_grow
-
-        if not core_f.any():
-            return frame_u8.copy(), np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
-
-        # Step 2: Thickness-adaptive full-res outline + drop-shadow shell
-        if out_h >= 720:
-            r_inner_aa = max(1, int(round(1 * s)))
-            r_glyph = max(2, int(round(2 * s)))
-            r_ol_min = max(3, int(round(3 * s)))
-            r_step = max(2, int(round(2 * s)))
-            r_valid = max(2, int(round(2 * s)))
-        else:
-            r_inner_aa = max(1, int(round(1 * s)))
-            r_glyph = max(1, int(round(2 * s)))
-            r_ol_min = max(2, int(round(3 * s)))
-            r_step = max(1, int(round(2 * s)))
-            r_valid = max(1, int(round(2 * s)))
-
-        d_inner = _dilate_box(core_f, r_inner_aa)
-        d_glyph = _dilate_box(d_inner, r_glyph - r_inner_aa)
-        d_ol = _dilate_box(d_glyph, r_ol_min - r_glyph)
-
-        m_glyph = d_inner | (d_glyph & dark_95)
-        m_ol_min = m_glyph | (d_ol & dark_95)
-        m_solid = m_ol_min | (_dilate_box(m_ol_min, r_step) & dark_95)
-        m_solid = m_solid | (_dilate_box(m_solid, r_step) & (cmax < 45))
-        m_inpaint = _dilate_box(m_solid, r_inner_aa)
-        valid_f = ~_dilate_box(m_inpaint, r_valid - r_inner_aa)
-        r_aa = 1
-        r_sh = 2
-
-    # Step 3: Phase-exact half-res sparse 4-directional IDW + 4-pass Jacobi clean plate
-    valid_h = (
-        valid_f[0::2, 0::2]
-        & valid_f[1::2, 0::2]
-        & valid_f[0::2, 1::2]
-        & valid_f[1::2, 1::2]
-    )
-    m_inp_h0 = (
-        m_inpaint[0::2, 0::2]
-        | m_inpaint[1::2, 0::2]
-        | m_inpaint[0::2, 1::2]
-        | m_inpaint[1::2, 1::2]
-    )
-    if h_h >= 1 and w_h >= 1:
-        non_inp_h = ~m_inp_h0
-        valid_h[0, :] |= non_inp_h[0, :]
-        valid_h[-1, :] |= non_inp_h[-1, :]
-        valid_h[:, 0] |= non_inp_h[:, 0]
-        valid_h[:, -1] |= non_inp_h[:, -1]
+    valid_h = ~(mask_f[0::2, 0::2] | mask_f[1::2, 0::2] | mask_f[0::2, 1::2] | mask_f[1::2, 1::2])
     if not valid_h.any():
-        valid_h = ~m_inp_h0
-    if not valid_h.any():
-        valid_h = np.zeros_like(m_inp_h0)
-        valid_h[0, :] = True
-        valid_h[-1, :] = True
-        valid_h[:, 0] = True
-        valid_h[:, -1] = True
+        valid_h[0, :] = valid_h[-1, :] = valid_h[:, 0] = valid_h[:, -1] = True
 
-    p_u16 = (
-        fp[0::2, 0::2, :].astype(np.uint16)
-        + fp[1::2, 0::2, :]
-        + fp[0::2, 1::2, :]
-        + fp[1::2, 1::2, :]
-        + 2
-    ) >> 2
-    p_f = p_u16.astype(np.float32)
-
-    fill_h = ~valid_h
+    p_f = ((fp[0::2, 0::2, :].astype(np.uint16) + fp[1::2, 0::2, :] + fp[0::2, 1::2, :] + fp[1::2, 1::2, :] + 2) >> 2).astype(np.float32)
     rec = p_f.copy()
-    fy_all, fx_all = np.nonzero(fill_h)
+    fy_all, fx_all = np.nonzero(~valid_h)
     if fy_all.size:
-        rows = np.arange(h_h, dtype=np.int32)[:, None]
-        cols = np.arange(w_h, dtype=np.int32)[None, :]
+        rows, cols = np.arange(h_h, dtype=np.int32)[:, None], np.arange(w_h, dtype=np.int32)[None, :]
         idx_u = np.maximum.accumulate(np.where(valid_h, rows, -1), axis=0)[fy_all, fx_all]
         idx_d = np.minimum.accumulate(np.where(valid_h, rows, h_h)[::-1], axis=0)[::-1][fy_all, fx_all]
         idx_l = np.maximum.accumulate(np.where(valid_h, cols, -1), axis=1)[fy_all, fx_all]
         idx_r = np.minimum.accumulate(np.where(valid_h, cols, w_h)[:, ::-1], axis=1)[:, ::-1][fy_all, fx_all]
-
-        hu = idx_u >= 0
-        hd = idx_d < h_h
-        hl = idx_l >= 0
-        hr = idx_r < w_h
-
-        cu = p_f[np.where(hu, idx_u, 0), fx_all]
-        cd = p_f[np.where(hd, idx_d, h_h - 1), fx_all]
-        cl = p_f[fy_all, np.where(hl, idx_l, 0)]
-        cr = p_f[fy_all, np.where(hr, idx_r, w_h - 1)]
-
-        du = np.maximum(fy_all - idx_u, 1).astype(np.float32)
-        dd = np.maximum(idx_d - fy_all, 1).astype(np.float32)
-        dl = np.maximum(fx_all - idx_l, 1).astype(np.float32)
-        dr = np.maximum(idx_r - fx_all, 1).astype(np.float32)
-
-        wu = np.where(hu, 1.0 / (du * du), 0.0)
-        wd = np.where(hd, 1.0 / (dd * dd), 0.0)
-        wl = np.where(hl, 1.0 / (dl * dl), 0.0)
-        wr = np.where(hr, 1.0 / (dr * dr), 0.0)
+        hu, hd, hl, hr = idx_u >= 0, idx_d < h_h, idx_l >= 0, idx_r < w_h
+        wu = np.where(hu, 1.0 / np.maximum(fy_all - idx_u, 1).astype(np.float32) ** 2, 0.0)
+        wd = np.where(hd, 1.0 / np.maximum(idx_d - fy_all, 1).astype(np.float32) ** 2, 0.0)
+        wl = np.where(hl, 1.0 / np.maximum(fx_all - idx_l, 1).astype(np.float32) ** 2, 0.0)
+        wr = np.where(hr, 1.0 / np.maximum(idx_r - fx_all, 1).astype(np.float32) ** 2, 0.0)
         wsum = wu + wd + wl + wr
         ok = wsum > 0.0
         inv_w = np.where(ok, 1.0 / np.where(ok, wsum, 1.0), 0.0)
-
         blended = (
-            cu * (wu * inv_w)[:, None]
-            + cd * (wd * inv_w)[:, None]
-            + cl * (wl * inv_w)[:, None]
-            + cr * (wr * inv_w)[:, None]
+            p_f[np.where(hu, idx_u, 0), fx_all] * (wu * inv_w)[:, None]
+            + p_f[np.where(hd, idx_d, h_h - 1), fx_all] * (wd * inv_w)[:, None]
+            + p_f[fy_all, np.where(hl, idx_l, 0)] * (wl * inv_w)[:, None]
+            + p_f[fy_all, np.where(hr, idx_r, w_h - 1)] * (wr * inv_w)[:, None]
         )
         rec[fy_all, fx_all] = np.where(ok[:, None], blended, p_f[fy_all, fx_all])
-
-        # 4-pass Jacobi harmonic diffusion strictly inside masked pixels
         if h_h >= 3 and w_h >= 3:
             inner = (fy_all > 0) & (fy_all < h_h - 1) & (fx_all > 0) & (fx_all < w_h - 1)
-            iy = fy_all[inner]
-            ix = fx_all[inner]
-            if iy.size:
+            if inner.any():
                 rec_flat = rec.reshape(h_h * w_h, 3)
-                idx_flat = (iy * w_h + ix).astype(np.intp)
+                idx_flat = (fy_all[inner] * w_h + fx_all[inner]).astype(np.intp)
                 for _ in range(4):
                     rec_flat[idx_flat] = 0.25 * (
-                        rec_flat[idx_flat - w_h]
-                        + rec_flat[idx_flat + w_h]
-                        + rec_flat[idx_flat - 1]
-                        + rec_flat[idx_flat + 1]
+                        rec_flat[idx_flat - w_h] + rec_flat[idx_flat + w_h] + rec_flat[idx_flat - 1] + rec_flat[idx_flat + 1]
                     )
+    return np.ascontiguousarray(Image.fromarray(np.clip(rec + 0.5, 0, 255).astype(np.uint8)).resize((bw, bh), _PIL_BILINEAR))
 
-    rec_h_u8 = np.clip(rec + 0.5, 0, 255).astype(np.uint8)
-    rec_u8 = np.ascontiguousarray(Image.fromarray(rec_h_u8).resize((bw, bh), _PIL_BILINEAR))
 
-    # Scalar BT.601 luma Y_B on clean plate
-    y_b = (
-        (
-            77 * rec_u8[:, :, 0].astype(np.uint16)
-            + 150 * rec_u8[:, :, 1].astype(np.uint16)
-            + 29 * rec_u8[:, :, 2].astype(np.uint16)
-            + 128
-        )
-        >> 8
-    ).astype(np.int16)
-    obs_b = y_b >= 24
+def prepare_clean_subtitle_frame(
+    frame_u8: np.ndarray,
+    boxes: List[DetBox],
+    prob_192: Optional[np.ndarray],
+    roi_y0: int,
+    roi_y1: int,
+    roi_x0: int,
+    roi_x1: int,
+    out_h: int,
+    out_w: int,
+    peer_frames: Optional[List[np.ndarray]] = None,
+    is_fade: bool = False,
+    version: int = 1,
+) -> PreparedSubResult:
+    """Build tight clean-flow inpainted frame, half-res GPU Formula B mask, and Porter-Duff AA matte."""
+    if not boxes:
+        return frame_u8, np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
+    s = out_h / 720.0
+    pad = max(8, int(round(10.0 * s)))
+    fy0 = max(0, (roi_y0 + min(b.y0 for b in boxes) - pad) & ~1)
+    fy1 = min(out_h, (roi_y0 + max(b.y1 for b in boxes) + pad + 1) & ~1)
+    fx0 = max(0, (roi_x0 + min(b.x0 for b in boxes) - pad) & ~1)
+    fx1 = min(out_w, (roi_x0 + max(b.x1 for b in boxes) + pad + 1) & ~1)
+    bh, bw = fy1 - fy0, fx1 - fx0
+    if bh < 4 or bw < 4:
+        return frame_u8, np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
 
-    if is_soft:
-        f_ol = np.zeros(3, dtype=np.uint8)
-        fg_px = fp[m_glyph]
-        f_fg_med = np.median(fg_px, axis=0) if fg_px.size else np.array([252.0, 252.0, 252.0])
-        f_fg = np.clip(f_fg_med + 0.5, 220, 255).astype(np.uint8)
-        y_fg = int((77 * int(f_fg[0]) + 150 * int(f_fg[1]) + 29 * int(f_fg[2]) + 128) >> 8)
+    fp = frame_u8[0, fy0:fy1, fx0:fx1, :]
+    fp_f = fp.astype(np.float32)
+    m_box = np.zeros((bh, bw), dtype=bool)
+    m_kern = np.zeros((bh, bw), dtype=bool)
+    for b in boxes:
+        bx0, bx1 = max(0, roi_x0 + b.x0 - fx0), min(bw, roi_x0 + b.x1 - fx0)
+        by0, by1 = max(0, roi_y0 + b.y0 - fy0), min(bh, roi_y0 + b.y1 - fy0)
+        bky0, bky1 = max(0, roi_y0 + b.ky0 - fy0), min(bh, roi_y0 + b.ky1 - fy0)
+        m_box[by0:by1, bx0:bx1] = True
+        m_kern[bky0:bky1, max(0, roi_x0 + b.kx0 - fx0) : min(bw, roi_x0 + b.kx1 - fx0)] = True
 
-        obs_br = (y_fg - y_b) >= 32
-        alpha_b_u8 = np.zeros((bh, bw), dtype=np.uint8)
-        alpha_u8 = np.zeros((bh, bw), dtype=np.uint8)
-
-        # Zone 2a: Bright AA + thin serif rim
-        aa_cand = _dilate_box(core_f, r_aa + 1) & (~m_glyph) & (~valid_f)
-        ay, ax = np.nonzero(aa_cand)
-        if ay.size:
-            yb_a = y_b[ay, ax].astype(np.int32)
-            yi_a = (
-                (
-                    77 * r_f[ay, ax].astype(np.uint16)
-                    + 150 * g_f[ay, ax].astype(np.uint16)
-                    + 29 * b_f[ay, ax].astype(np.uint16)
-                    + 128
-                )
-                >> 8
-            ).astype(np.int32)
-            diff_b = yi_a - yb_a
-            denom_b = np.maximum(y_fg - yb_a, 16)
-            raw_ab = (diff_b * 255 + (denom_b >> 1)) // denom_b
-            ab = np.where(diff_b > 4, np.clip(raw_ab, 0, 255), 0).astype(np.uint8)
-            alpha_b_u8[ay, ax] = ab
-
-        # Zone 2b: Subtle soft dark shadow / micro-border tightly around strokes
-        sh_cand = _dilate_box(core_f, r_sh) & (~m_glyph) & (~valid_f)
-        sy, sx = np.nonzero(sh_cand)
-        if sy.size:
-            yb_s = y_b[sy, sx].astype(np.int32)
-            yi_s = (
-                (
-                    77 * r_f[sy, sx].astype(np.uint16)
-                    + 150 * g_f[sy, sx].astype(np.uint16)
-                    + 29 * b_f[sy, sx].astype(np.uint16)
-                    + 128
-                )
-                >> 8
-            ).astype(np.int32)
-            diff_d = yb_s - yi_s
-            denom_d = np.maximum(yb_s - 2, 16)
-            ad = np.clip(((diff_d - 3) * 255 + (denom_d >> 1)) // denom_d, 0, 255).astype(np.uint8)
-            alpha_u8[sy, sx] = ad
-
-        m_inpaint_final = m_inpaint
-        # Copy clean plate strictly inside m_inpaint_final
-        fc = frame_u8.copy()
-        dst_sub = fc[0, fy0:fy1, fx0:fx1, :]
-        if dst_sub.strides[2] == 1 and dst_sub.strides[1] == 3 and rec_u8.flags.c_contiguous:
-            np.copyto(
-                dst_sub.view(_VOID3).squeeze(-1),
-                rec_u8.view(_VOID3).squeeze(-1),
-                where=m_inpaint_final,
+    prob_crop = np.zeros((bh, bw), dtype=np.float32)
+    if prob_192 is not None:
+        roi_h, roi_w = roi_y1 - roi_y0, roi_x1 - roi_x0
+        cy0, cy1 = max(roi_y0, fy0) - roi_y0, min(roi_y1, fy1) - roi_y0
+        cx0, cx1 = max(roi_x0, fx0) - roi_x0, min(roi_x1, fx1) - roi_x0
+        if cy1 > cy0 and cx1 > cx0:
+            p_im = Image.fromarray(prob_192, mode="F").resize(
+                (cx1 - cx0, cy1 - cy0), _PIL_BILINEAR,
+                box=(max(0.0, cx0 * (_DET_W / float(roi_w))), max(0.0, cy0 * (_DET_H / float(roi_h))),
+                     min(float(_DET_W), cx1 * (_DET_W / float(roi_w))), min(float(_DET_H), cy1 * (_DET_H / float(roi_h)))),
             )
+            prob_crop[(roi_y0 + cy0) - fy0 : (roi_y0 + cy1) - fy0, (roi_x0 + cx0) - fx0 : (roi_x0 + cx1) - fx0] = np.asarray(p_im, dtype=np.float32)
+
+    is_static_any = np.ones((bh, bw), dtype=bool)
+    if peer_frames and not is_fade:
+        dt_min = np.full((bh, bw), 255, dtype=np.uint8)
+        for pf in peer_frames:
+            np.minimum(dt_min, _max_abs_diff_u8(fp, pf[0, fy0:fy1, fx0:fx1, :]), out=dt_min)
+        is_static_any = dt_min <= 18
+
+    # 1. Estimate exact glyph fill RGB from high-confidence static DBNet ridge
+    ridge_hi = m_box & (prob_crop >= 0.40) & is_static_any
+    if int(ridge_hi.sum()) < 16:
+        ridge_hi = m_kern & is_static_any
+    if int(ridge_hi.sum()) < 16:
+        ridge_hi = m_kern
+    fp_hi = fp_f[ridge_hi]
+    y_hi = 0.299 * fp_hi[:, 0] + 0.587 * fp_hi[:, 1] + 0.114 * fp_hi[:, 2]
+    ink_px = fp_hi[y_hi >= float(np.percentile(y_hi, 82))]
+    f_fill = np.median(ink_px, axis=0).astype(np.float32) if ink_px.size else np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    y_fill = float(0.299 * f_fill[0] + 0.587 * f_fill[1] + 0.114 * f_fill[2])
+
+    # 2. Extract thin glyph fill strokes (rejecting solid bright background blobs
+    #    and floating bright highlights above the text line while keeping all accents/dots)
+    tol_fill = 44.0 if (not is_fade or y_fill >= 120.0) else max(18.0, min(44.0, 0.35 * y_fill))
+    ink_dist = np.abs(fp_f - f_fill[None, None, :]).max(axis=2)
+    cand_fill = m_box & is_static_any & (ink_dist <= tol_fill)
+    r_blob = max(4, int(round(4.5 * s)))
+    big_blob = _dilate_box(~_dilate_box(~cand_fill, r_blob), r_blob + 2)
+    m_fill = (cand_fill & (~big_blob)) | (m_box & is_static_any & (prob_crop >= 0.40) & (ink_dist <= 28.0))
+    # Font-size-adaptive x-height anchor per box: keeps all stems, descenders, and diacritics
+    # while rejecting floating highlights (e.g. eye-shine) above the accent band.
+    m_body_fill = np.zeros((bh, bw), dtype=bool)
+    r_acc = max(4, int(round(6.0 * s)))
+    for b in boxes:
+        bx0, bx1 = max(0, roi_x0 + b.x0 - fx0), min(bw, roi_x0 + b.x1 - fx0)
+        by0, by1 = max(0, roi_y0 + b.y0 - fy0), min(bh, roi_y0 + b.y1 - fy0)
+        bky0, bky1 = max(0, roi_y0 + b.ky0 - fy0), min(bh, roi_y0 + b.ky1 - fy0)
+        if by1 <= by0 or bx1 <= bx0:
+            continue
+        row_cnt = m_fill[by0:by1, bx0:bx1].sum(axis=1)
+        rmax = int(row_cnt.max()) if row_cnt.size else 0
+        dense = np.flatnonzero(row_cnt >= max(4, int(0.25 * rmax)))
+        if dense.size >= 2:
+            y_bt = by0 + int(dense[0])
+            y_bb = by0 + int(dense[-1]) + 1
+            h_body = max(8, y_bb - y_bt)
+            r_acc = max(r_acc, int(round(0.38 * h_body)))
+            m_body_fill[y_bt:by1, bx0:bx1] |= m_fill[y_bt:by1, bx0:bx1]
         else:
-            np.copyto(dst_sub, rec_u8, where=m_inpaint_final[:, :, None])
+            m_body_fill[bky0:by1, bx0:bx1] |= m_fill[bky0:by1, bx0:bx1]
+    if m_body_fill.any():
+        m_stem = m_body_fill.copy()
+        max_grow = max(6, int(round(12.0 * s)))
+        for _ in range(max_grow):
+            nxt = _dilate_box(m_stem, 1) & m_fill
+            if not (nxt & (~m_stem)).any():
+                break
+            m_stem |= nxt
+        r_acc_x = max(3, int(round(5.0 * s)))
+        up_base = m_body_fill.copy()
+        for dx in range(1, r_acc_x + 1):
+            if dx < bw:
+                up_base[:, dx:] |= m_body_fill[:, :-dx]
+                up_base[:, :-dx] |= m_body_fill[:, dx:]
+        up_reach = up_base.copy()
+        for d in range(1, r_acc + 1):
+            if d < bh:
+                up_reach[:-d, :] |= up_base[d:, :]
+        acc_cur = m_stem | (m_fill & up_reach)
+        for _ in range(max(4, int(round(6.0 * s)))):
+            nxt = _dilate_box(acc_cur, 1) & m_fill
+            if not (nxt & (~acc_cur)).any():
+                break
+            acc_cur |= nxt
+        m_fill = acc_cur
 
-        # GPU Formula B disocclusion mask at half-res
-        m_inp_h = (
-            m_inpaint_final[0::2, 0::2]
-            | m_inpaint_final[1::2, 0::2]
-            | m_inpaint_final[0::2, 1::2]
-            | m_inpaint_final[1::2, 1::2]
-        )
-        m_gpu_box = _dilate_box(m_inp_h, 1)
-        gpu_m = np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8)
-        gpu_m[0, 0, fy0 >> 1 : fy1 >> 1, fx0 >> 1 : fx1 >> 1] = m_gpu_box.astype(np.uint8) * 255
+    # 3. Measure true outline RGB in tight outer ring and grow strictly hugging outline
+    r_in = max(1, int(round(1.3 * s)))
+    r_out_sample = max(2, int(round(3.0 * s)))
+    ring_out = _dilate_box(m_fill, r_out_sample) & (~_dilate_box(m_fill, max(1, int(round(1.0 * s))))) & m_box
+    r_px = fp_f[ring_out & is_static_any]
+    if r_px.shape[0] < 24:
+        r_px = fp_f[ring_out]
+    has_outline = False
+    f_out = np.zeros(3, dtype=np.float32)
+    f_shadow = np.zeros(3, dtype=np.float32)
+    m_outline = np.zeros((bh, bw), dtype=bool)
+    if r_px.shape[0] >= 16:
+        r_y = 0.299 * r_px[:, 0] + 0.587 * r_px[:, 1] + 0.114 * r_px[:, 2]
+        dark_margin = min(45.0, max(20.0, 0.35 * y_fill))
+        r_diff = np.abs(r_px - f_fill[None, :]).max(axis=1)
+        cand_out = r_px[(r_y < y_fill - dark_margin) | (r_diff >= 65.0)]
+        if cand_out.shape[0] >= 16:
+            co_y = 0.299 * cand_out[:, 0] + 0.587 * cand_out[:, 1] + 0.114 * cand_out[:, 2]
+            seed_px = cand_out[co_y <= float(np.percentile(co_y, 50))]
+            f0_out = np.median(seed_px, axis=0).astype(np.float32)
+            f_shadow = f0_out
+            if cand_out.shape[0] >= int(0.30 * r_px.shape[0]):
+                close = np.sum((cand_out - f0_out[None, :]) ** 2, axis=1) <= 36.0 ** 2
+                if int(close.sum()) >= max(16, int(0.35 * r_px.shape[0])):
+                    f_out = np.median(cand_out[close], axis=0).astype(np.float32)
+                    has_outline = True
 
-        gy, gx = np.nonzero(m_glyph)
-        by_i, bx_i = np.nonzero(aa_cand & (alpha_b_u8 > 2))
-        ab_rim = alpha_b_u8[by_i, bx_i]
-        obs_br_rim = obs_br[by_i, bx_i]
-        # Mark Zone 1 glyphs opaque (255) in bright AA cross-frame table to prevent 1px-shift holes
-        alpha_b_u8[m_glyph] = 255
+    if has_outline:
+        d_out2 = np.sum((fp_f - f_out[None, None, :]) ** 2, axis=2)
+        y_out = float(0.299 * f_out[0] + 0.587 * f_out[1] + 0.114 * f_out[2])
+        r_out_eff = max(3, int(round(6.0 * s))) if y_out < 18.0 else max(2, int(round(3.5 * s)))
 
-        ry, rx = np.nonzero(sh_cand & (alpha_u8 > 2))
-        a_rim = alpha_u8[ry, rx]
-        obs_rim = obs_b[ry, rx]
+        d_fo = f_fill - f_out
+        d_fo2 = float(np.dot(d_fo, d_fo))
+        near_fill = _dilate_box(m_fill, r_out_eff) & (~m_fill) & m_box
+        inner_ring = _dilate_box(m_fill, r_in) & (~m_fill) & m_box
+        m_trans = np.zeros((bh, bw), dtype=bool)
+        if d_fo2 > 25.0 ** 2 and inner_ring.any():
+            iy, ix = np.nonzero(inner_ring & is_static_any)
+            if iy.size:
+                diff = fp_f[iy, ix] - f_out[None, :]
+                t = (diff @ d_fo) / d_fo2
+                tc = np.clip(t, 0.0, 1.0)
+                perp = np.abs(diff - tc[:, None] * d_fo[None, :]).max(axis=1)
+                ok_t = (t >= -0.05) & (t <= 1.05) & (perp <= 22.0)
+                m_trans[iy[ok_t], ix[ok_t]] = True
+        out_tol = 36.0 if y_out < 18.0 else 28.0
+        out_cand = near_fill & is_static_any & (d_out2 <= out_tol ** 2)
+        cur = m_fill | m_trans
+        for _ in range(r_out_eff):
+            nxt = _dilate_box(cur, 1) & out_cand
+            if not (nxt & (~cur)).any():
+                break
+            cur |= nxt
+        m_outline = cur & (~m_fill)
 
-        prep = PreparedSub(
-            fy0=fy0,
-            fy1=fy1,
-            fx0=fx0,
-            fx1=fx1,
-            gy=gy.astype(np.int32),
-            gx=gx.astype(np.int32),
-            ry=ry.astype(np.int32),
-            rx=rx.astype(np.int32),
-            a_rim=a_rim,
-            obs_rim=obs_rim,
-            alpha_u8=alpha_u8,
-            obs_b=obs_b,
-            f_ol=f_ol,
-            mode="soft",
-            version=version,
-            by=by_i.astype(np.int32),
-            bx=bx_i.astype(np.int32),
-            ab_rim=ab_rim,
-            obs_br_rim=obs_br_rim,
-            alpha_b_u8=alpha_b_u8,
-            obs_br=obs_br,
-            f_fg=f_fg,
-        )
-        return fc, gpu_m, prep
+    m_core = m_fill | m_outline
+    if not m_core.any():
+        m_core = m_box & (prob_crop >= 0.30)
+    if not m_core.any():
+        return frame_u8, np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8), None
 
-    # Estimate outline ink color f_ol from ol_ring (pure black fast path for standard anime subs)
-    ol_ring = m_ol_min & (~m_glyph) & dark_95
-    f_ol = np.zeros(3, dtype=np.uint8)
-    y_ol = 0
-    if ol_ring.any():
-        ol_px = fp[ol_ring]
-        if float(ol_px.mean()) >= 10.0:
-            ol_med = np.median(ol_px, axis=0)
-            if float(ol_med.mean()) >= 10.0:
-                f_ol = np.clip(ol_med + 0.5, 0, 255).astype(np.uint8)
-                y_ol = int((77 * int(f_ol[0]) + 150 * int(f_ol[1]) + 29 * int(f_ol[2]) + 128) >> 8)
+    # 4. Tight inpaint + exact Porter-Duff inverse AA matte on 100% of (m_inpaint \ m_core)
+    m_box_pad = _dilate_box(m_box, 2)
+    r_aa = max(1, int(round(1.5 * s)))
+    m_inpaint = _dilate_box(m_core, r_aa) & m_box_pad
+    b_tight = _inpaint_half_res(fp, m_inpaint)
 
-    rim_cand = (~valid_f) & (~m_glyph)
     alpha_u8 = np.zeros((bh, bw), dtype=np.uint8)
-    m_inpaint_final = m_inpaint
-    rc_y, rc_x = np.nonzero(rim_cand)
-    if rc_y.size:
-        yb_r = y_b[rc_y, rc_x].astype(np.int32)
-        yi_r = (
-            (
-                77 * r_f[rc_y, rc_x].astype(np.uint16)
-                + 150 * g_f[rc_y, rc_x].astype(np.uint16)
-                + 29 * b_f[rc_y, rc_x].astype(np.uint16)
-                + 128
-            )
-            >> 8
-        ).astype(np.int32)
-        diff_r = yb_r - yi_r
-        d_r = np.maximum(yb_r - y_ol - 2, 8)
-        a_r = np.clip(((diff_r - 2) * 255 + (d_r >> 1)) // d_r, 0, 255).astype(np.uint8)
-        alpha_u8[rc_y, rc_x] = a_r
+    fg_u8 = fp.copy()
+    obs_b = np.zeros((bh, bw), dtype=bool)
+    alpha_u8[m_core] = 255
 
-        force_solid = m_ol_min & (~m_glyph) & (cmax < 35)
-        alpha_u8[force_solid] = 255
+    hy, hx = np.nonzero(m_inpaint & (~m_core))
+    if hy.size:
+        ip_h = fp_f[hy, hx]
+        bp_h = b_tight[hy, hx].astype(np.float32)
+        if has_outline:
+            f_edge_h = np.broadcast_to(f_out[None, :], ip_h.shape)
+            v = f_edge_h - bp_h
+            d2 = np.sum(v * v, axis=1)
+            a_proj = np.clip(np.sum((ip_h - bp_h) * v, axis=1) / np.maximum(d2, 24.0 ** 2), 0.0, 1.0)
+        else:
+            v_f = f_fill[None, :] - bp_h
+            d2_f = np.sum(v_f * v_f, axis=1)
+            a_f = np.clip(np.sum((ip_h - bp_h) * v_f, axis=1) / np.maximum(d2_f, 24.0 ** 2), 0.0, 1.0)
+            v_s = f_shadow[None, :] - bp_h
+            d2_s = np.sum(v_s * v_s, axis=1)
+            a_s = np.clip(np.sum((ip_h - bp_h) * v_s, axis=1) / np.maximum(d2_s, 24.0 ** 2), 0.0, 1.0)
+            use_f = a_f >= a_s
+            f_edge_h = np.where(use_f[:, None], f_fill[None, :], f_shadow[None, :])
+            v = np.where(use_f[:, None], v_f, v_s)
+            d2 = np.where(use_f, d2_f, d2_s)
+            a_proj = np.where(use_f, a_f, a_s)
+        # Luma-consistent confidence (immune to YUV 4:2:0 chroma subsampling on saturated edges)
+        i_hat = bp_h + a_proj[:, None] * v
+        y_err = np.abs(
+            0.299 * (ip_h[:, 0] - i_hat[:, 0])
+            + 0.587 * (ip_h[:, 1] - i_hat[:, 1])
+            + 0.114 * (ip_h[:, 2] - i_hat[:, 2])
+        )
+        conf = np.clip((48.0 - y_err) / 24.0, 0.0, 1.0)
+        a_h = a_proj * conf
+        alpha_u8[hy, hx] = np.clip(a_h * 254.0 + 0.5, 0.0, 254.0).astype(np.uint8)
+        fg_u8[hy, hx] = np.clip(f_edge_h + 0.5, 0.0, 255.0).astype(np.uint8)
+        obs_b[hy, hx] = d2 >= 28.0 ** 2
 
-        extra_r = (a_r > 20) & (diff_r > 10)
-        if extra_r.any():
-            m_inpaint_final = m_inpaint.copy()
-            m_inpaint_final[rc_y[extra_r], rc_x[extra_r]] = True
-
-    # Copy clean plate strictly inside m_inpaint_final (zero leftover dark caps)
     fc = frame_u8.copy()
     dst_sub = fc[0, fy0:fy1, fx0:fx1, :]
-    if dst_sub.strides[2] == 1 and dst_sub.strides[1] == 3 and rec_u8.flags.c_contiguous:
-        np.copyto(
-            dst_sub.view(_VOID3).squeeze(-1),
-            rec_u8.view(_VOID3).squeeze(-1),
-            where=m_inpaint_final,
-        )
+    if dst_sub.strides[2] == 1 and dst_sub.strides[1] == 3 and b_tight.flags.c_contiguous:
+        np.copyto(dst_sub.view(_VOID3).squeeze(-1), b_tight.view(_VOID3).squeeze(-1), where=m_inpaint)
     else:
-        np.copyto(dst_sub, rec_u8, where=m_inpaint_final[:, :, None])
+        np.copyto(dst_sub, b_tight, where=m_inpaint[:, :, None])
 
-    # GPU Formula B disocclusion mask at half-res
-    m_inp_h = (
-        m_inpaint_final[0::2, 0::2]
-        | m_inpaint_final[1::2, 0::2]
-        | m_inpaint_final[0::2, 1::2]
-        | m_inpaint_final[1::2, 1::2]
-    )
-    m_gpu_box = _dilate_box(m_inp_h, 1)
+    m_inp_h = m_inpaint[0::2, 0::2] | m_inpaint[1::2, 0::2] | m_inpaint[0::2, 1::2] | m_inpaint[1::2, 1::2]
     gpu_m = np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8)
-    gpu_m[0, 0, fy0 >> 1 : fy1 >> 1, fx0 >> 1 : fx1 >> 1] = m_gpu_box.astype(np.uint8) * 255
-
-    # Pre-index Zone 1 verbatim glyph pixels and Zone 2 subpixel alpha-matte rim pixels
-    gy, gx = np.nonzero(m_glyph)
-    ry, rx = np.nonzero(rim_cand & (alpha_u8 > 2))
-    a_rim = alpha_u8[ry, rx]
-    obs_rim = obs_b[ry, rx]
-    # Mark Zone 1 glyphs as opaque (255) in the 2D cross-frame lookup table so a 1px glyph-edge
-    # shift between adjacent frames never punches a zero-alpha hole into the inner outline.
-    alpha_u8[m_glyph] = 255
-
-    prep = PreparedSub(
-        fy0=fy0,
-        fy1=fy1,
-        fx0=fx0,
-        fx1=fx1,
-        gy=gy.astype(np.int32),
-        gx=gx.astype(np.int32),
-        ry=ry.astype(np.int32),
-        rx=rx.astype(np.int32),
-        a_rim=a_rim,
-        obs_rim=obs_rim,
-        alpha_u8=alpha_u8,
-        obs_b=obs_b,
-        f_ol=f_ol,
-        mode="outlined",
-        version=version,
-    )
-    return fc, gpu_m, prep
-
-
-def _stabilize_alpha(
-    fy0: int,
-    fy1: int,
-    fx0: int,
-    fx1: int,
-    ly: np.ndarray,
-    lx: np.ndarray,
-    a_self: np.ndarray,
-    o_self: np.ndarray,
-    p_oth: PreparedSub,
-    oth_alpha: np.ndarray,
-    oth_obs: np.ndarray,
-) -> np.ndarray:
-    """Observability-gated temporal minimum across two PreparedSub lookup tables."""
-    if p_oth.fy0 == fy0 and p_oth.fy1 == fy1 and p_oth.fx0 == fx0 and p_oth.fx1 == fx1:
-        a_oth = oth_alpha[ly, lx]
-        o_oth = oth_obs[ly, lx]
-    else:
-        o_bh = p_oth.fy1 - p_oth.fy0
-        o_bw = p_oth.fx1 - p_oth.fx0
-        oy = (fy0 - p_oth.fy0) + ly
-        ox = (fx0 - p_oth.fx0) + lx
-        in_b = (oy >= 0) & (oy < o_bh) & (ox >= 0) & (ox < o_bw)
-        a_oth = np.zeros_like(a_self)
-        o_oth = np.zeros_like(o_self)
-        if in_b.any():
-            oy_in = oy[in_b]
-            ox_in = ox[in_b]
-            a_oth[in_b] = oth_alpha[oy_in, ox_in]
-            o_oth[in_b] = oth_obs[oy_in, ox_in]
-    return np.where(
-        o_self & o_oth,
-        np.minimum(a_self, a_oth),
-        np.where(o_self, a_self, np.where(o_oth, a_oth, np.maximum(a_self, a_oth))),
-    )
+    gpu_m[0, 0, fy0 >> 1 : fy1 >> 1, fx0 >> 1 : fx1 >> 1] = m_inp_h.astype(np.uint8) * 255
+    return fc, gpu_m, PreparedSub(fy0, fy1, fx0, fx1, alpha_u8, fg_u8, obs_b, m_core, version)
 
 
 def composite_verified_sub_inplace(
@@ -1530,398 +602,338 @@ def composite_verified_sub_inplace(
     prep1: Optional[PreparedSub],
     same_sub: bool,
 ) -> bool:
-    """Step 4: Composite Zone 1 verbatim glyphs and Zone 2 observability-gated temporal alpha matte."""
+    """Composite crisp core glyphs and observability-gated alpha-matte halo onto out_u8."""
     src_u8 = f0 if frac < 0.5 else f1
-    p_self = prep0 if frac < 0.5 else prep1
-    p_oth = prep1 if frac < 0.5 else prep0
+    p_self, p_oth = (prep0, prep1) if frac < 0.5 else (prep1, prep0)
     if p_self is None:
         return False
 
     fy0, fy1, fx0, fx1 = p_self.fy0, p_self.fy1, p_self.fx0, p_self.fx1
-    dst = out_u8[0, fy0:fy1, fx0:fx1, :]
-    src = src_u8[0, fy0:fy1, fx0:fx1, :]
+    dst, src = out_u8[0, fy0:fy1, fx0:fx1, :], src_u8[0, fy0:fy1, fx0:fx1, :]
+    src0, src1 = f0[0, fy0:fy1, fx0:fx1, :], f1[0, fy0:fy1, fx0:fx1, :]
 
-    if p_self.mode == "soft":
-        has_b = p_self.by is not None and p_self.by.size > 0
-        if p_self.gy.size == 0 and p_self.ry.size == 0 and not has_b:
+    is_fade = False
+    if same_sub and p_oth is not None and p_self.core_mask.any():
+        c0, c1 = src0[p_self.core_mask].astype(np.float32), src1[p_self.core_mask].astype(np.float32)
+        y0 = 0.299 * c0[:, 0] + 0.587 * c0[:, 1] + 0.114 * c0[:, 2]
+        y1 = 0.299 * c1[:, 0] + 0.587 * c1[:, 1] + 0.114 * c1[:, 2]
+        dy = y1 - y0
+        if float(np.median(np.abs(dy))) >= 3.0 and abs(float(dy.mean())) >= 2.5:
+            y0m, y1m = y0 - float(y0.mean()), y1 - float(y1.mean())
+            den = math.sqrt(float((y0m * y0m).sum() * (y1m * y1m).sum()))
+            is_fade = den > 1e-2 and (float((y0m * y1m).sum()) / den) >= 0.78
+
+    if is_fade:
+        ay, ax = np.nonzero(p_self.alpha_u8 > 2)
+        if not ay.size:
             return False
-        can_pair = same_sub and p_oth is not None and p_oth.mode == "soft"
-
-        # Zone 2b: Subtle soft dark shadow (apply before bright AA and Zone 1 core)
-        if p_self.ry.size:
-            if can_pair and p_oth is not None:
-                a_d = _stabilize_alpha(
-                    fy0, fy1, fx0, fx1, p_self.ry, p_self.rx,
-                    p_self.a_rim, p_self.obs_rim, p_oth, p_oth.alpha_u8, p_oth.obs_b,
-                )
-            else:
-                a_d = p_self.a_rim
-            keep_d = a_d > 2
-            if keep_d.any():
-                ky = p_self.ry[keep_d]
-                kx = p_self.rx[keep_d]
-                ia16 = (255 - a_d[keep_d].astype(np.uint16))[:, None]
-                d16 = dst[ky, kx].astype(np.uint16)
-                dst[ky, kx] = ((ia16 * d16 + 128) // 255).astype(np.uint8)
-
-        # Zone 2a: Bright AA & thin serif rim
-        if (
-            has_b
-            and p_self.by is not None
-            and p_self.bx is not None
-            and p_self.ab_rim is not None
-            and p_self.obs_br_rim is not None
-            and p_self.f_fg is not None
-        ):
-            if can_pair and p_oth is not None and p_oth.alpha_b_u8 is not None and p_oth.obs_br is not None:
-                a_b = _stabilize_alpha(
-                    fy0, fy1, fx0, fx1, p_self.by, p_self.bx,
-                    p_self.ab_rim, p_self.obs_br_rim, p_oth, p_oth.alpha_b_u8, p_oth.obs_br,
-                )
-            else:
-                a_b = p_self.ab_rim
-            keep_b = a_b > 2
-            if keep_b.any():
-                ky = p_self.by[keep_b]
-                kx = p_self.bx[keep_b]
-                a16 = a_b[keep_b].astype(np.uint16)[:, None]
-                ia16 = 255 - a16
-                d16 = dst[ky, kx].astype(np.uint16)
-                fg16 = p_self.f_fg.astype(np.uint16)[None, :]
-                dst[ky, kx] = ((ia16 * d16 + a16 * fg16 + 128) // 255).astype(np.uint8)
-
-        # Zone 1: Verbatim opaque white glyph interior (drawn last so text stays razor sharp)
-        if p_self.gy.size:
-            dst[p_self.gy, p_self.gx] = src[p_self.gy, p_self.gx]
+        w1 = float(frac)
+        fg_f = np.clip((1.0 - w1) * src0[ay, ax].astype(np.float32) + w1 * src1[ay, ax].astype(np.float32) + 0.5, 0.0, 255.0).astype(np.uint16)
+        a16 = p_self.alpha_u8[ay, ax].astype(np.uint16)[:, None]
+        dst[ay, ax] = (((255 - a16) * dst[ay, ax].astype(np.uint16) + a16 * fg_f + 128) // 255).astype(np.uint8)
         return True
 
-    if p_self.gy.size == 0 and p_self.ry.size == 0:
-        return False
+    cy, cx = np.nonzero(p_self.core_mask)
+    if cy.size:
+        dst[cy, cx] = src[cy, cx]
 
-    # Zone 1: Verbatim full-res copy of white glyph core + inner solid outline
-    if p_self.gy.size:
-        dst[p_self.gy, p_self.gx] = src[p_self.gy, p_self.gx]
-
-    # Zone 2: Observability-gated temporal subpixel alpha-matte blend on outer outline + drop shadow
-    if p_self.ry.size:
-        a_self = p_self.a_rim
-        o_self = p_self.obs_rim
+    hy, hx = np.nonzero((p_self.alpha_u8 > 2) & (~p_self.core_mask))
+    if hy.size:
+        a_self = p_self.alpha_u8[hy, hx]
         if same_sub and p_oth is not None:
-            a_stab = _stabilize_alpha(
-                fy0, fy1, fx0, fx1, p_self.ry, p_self.rx,
-                a_self, o_self, p_oth, p_oth.alpha_u8, p_oth.obs_b,
-            )
+            o_self = p_self.obs_b[hy, hx]
+            if (p_oth.fy0, p_oth.fy1, p_oth.fx0, p_oth.fx1) == (fy0, fy1, fx0, fx1):
+                a_oth, o_oth = p_oth.alpha_u8[hy, hx], p_oth.obs_b[hy, hx]
+            else:
+                o_bh, o_bw = p_oth.alpha_u8.shape
+                oy, ox = (fy0 - p_oth.fy0) + hy, (fx0 - p_oth.fx0) + hx
+                in_b = (oy >= 0) & (oy < o_bh) & (ox >= 0) & (ox < o_bw)
+                a_oth, o_oth = np.zeros(hy.shape[0], dtype=np.uint8), np.zeros(hy.shape[0], dtype=bool)
+                if in_b.any():
+                    a_oth[in_b], o_oth[in_b] = p_oth.alpha_u8[oy[in_b], ox[in_b]], p_oth.obs_b[oy[in_b], ox[in_b]]
+            a_stab = np.where(o_self & o_oth, np.minimum(a_self, a_oth), np.where(o_self, a_self, np.where(o_oth, a_oth, np.maximum(a_self, a_oth))))
         else:
             a_stab = a_self
-
         keep = a_stab > 2
         if keep.any():
-            ky = p_self.ry[keep]
-            kx = p_self.rx[keep]
+            ky, kx = hy[keep], hx[keep]
             a16 = a_stab[keep].astype(np.uint16)[:, None]
-            ia16 = 255 - a16
-            d16 = dst[ky, kx].astype(np.uint16)
-            if p_self.f_ol[0] == 0 and p_self.f_ol[1] == 0 and p_self.f_ol[2] == 0:
-                dst[ky, kx] = ((ia16 * d16 + 128) // 255).astype(np.uint8)
-            else:
-                f_ol16 = p_self.f_ol.astype(np.uint16)[None, :]
-                dst[ky, kx] = ((ia16 * d16 + a16 * f_ol16 + 128) // 255).astype(np.uint8)
-
-    # Dark-to-bright transition recovery: when p_self had unobservable dark background pixels
-    # (alpha <= 2 and ~obs_b) where p_oth observed a bright background with real rim alpha,
-    # apply p_oth's measured alpha so outer drop-shadow/rim transitions stay smooth across frac=0.5.
-    if same_sub and p_oth is not None and p_oth.ry.size and (not p_self.obs_b.all()):
-        o_obs = p_oth.obs_rim
-        if o_obs.any():
-            sy = (p_oth.fy0 - fy0) + p_oth.ry[o_obs]
-            sx = (p_oth.fx0 - fx0) + p_oth.rx[o_obs]
-            s_bh, s_bw = p_self.alpha_u8.shape
-            in_s = (sy >= 0) & (sy < s_bh) & (sx >= 0) & (sx < s_bw)
-            if in_s.any():
-                sy_i = sy[in_s]
-                sx_i = sx[in_s]
-                need = (p_self.alpha_u8[sy_i, sx_i] <= 2) & (~p_self.obs_b[sy_i, sx_i])
-                if need.any():
-                    ey = sy_i[need]
-                    ex = sx_i[need]
-                    ea = p_oth.a_rim[o_obs][in_s][need]
-                    a16 = ea.astype(np.uint16)[:, None]
-                    ia16 = 255 - a16
-                    d16 = dst[ey, ex].astype(np.uint16)
-                    if p_oth.f_ol[0] == 0 and p_oth.f_ol[1] == 0 and p_oth.f_ol[2] == 0:
-                        dst[ey, ex] = ((ia16 * d16 + 128) // 255).astype(np.uint8)
-                    else:
-                        f_ol16 = p_oth.f_ol.astype(np.uint16)[None, :]
-                        dst[ey, ex] = ((ia16 * d16 + a16 * f_ol16 + 128) // 255).astype(np.uint8)
-
-    return True
+            dst[ky, kx] = (((255 - a16) * dst[ky, kx].astype(np.uint16) + a16 * p_self.fg_u8[ky, kx].astype(np.uint16) + 128) // 255).astype(np.uint8)
+    return bool(cy.size or hy.size)
 
 
 class SubtitleTracker:
-    """Dual-path (Path A Outlined + Path B Outline-Free/Soft-Shadow) temporal subtitle verifier
-    with letterbox-aware ROI and cache-coherent per-frame detection & inpainting caches.
-    """
+    """Async CPU PP-OCRv5_mobile_det tracker with 5-frame temporal consensus,
+    1-frame dropout bridge, anti-half-erase invariant, and cache-coherent clean plates."""
 
     def __init__(self, out_h: int, out_w: int, y0: int, y1: int, x0: int, x1: int) -> None:
-        self.out_h = out_h
-        self.out_w = out_w
-        self.y0 = y0
-        self.y1 = y1
-        self.x0 = x0
-        self.x1 = x1
+        self.out_h, self.out_w, self.y0, self.y1, self.x0, self.x1 = out_h, out_w, y0, y1, x0, x1
         self.zero_gpu_mask = np.zeros((1, 1, out_h >> 1, out_w >> 1), dtype=np.uint8)
-        self._raw_cache: "OrderedDict[int, RawSubResult]" = OrderedDict()
-        self._strict_cache: "OrderedDict[int, bool]" = OrderedDict()
-        self._soft_strict_cache: "OrderedDict[int, Optional[np.ndarray]]" = OrderedDict()
-        self._verified_core: "OrderedDict[int, Tuple[np.ndarray, str]]" = OrderedDict()
-        self._prep_cache: "OrderedDict[int, Tuple[PreparedSubResult, np.ndarray, str]]" = OrderedDict()
+        self._detector: Optional[_OpenVINOTextDetector] = _OpenVINOTextDetector(TEXT_DET_MODEL_PATH, TEXT_DET_DEVICE)
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rife-textdet")
+        self._closed = False
+        self._roi_epoch = 0
+        self._prev_roi_epoch = -1
+        self._prev_small: Optional[np.ndarray] = None
+        self._prev_roi_shape: Tuple[int, int] = (0, 0)
+        self._prev_det_res: _DetResult = (None, [])
+
+        self._obs_order: Deque[int] = deque(maxlen=_OBS_MAX)
+        self._obs_frames: "OrderedDict[int, np.ndarray]" = OrderedDict()
+        self._det_futures: "OrderedDict[int, Future[_DetResult]]" = OrderedDict()
+        self._raw_cache: "OrderedDict[int, _DetResult]" = OrderedDict()
+        self._confirmed_boxes: "OrderedDict[int, List[DetBox]]" = OrderedDict()
+        self._pair_meta: Dict[int, Tuple[List[int], bool]] = {}
+        self._prep_cache: "OrderedDict[int, Tuple[PreparedSubResult, Tuple[Tuple[int, ...], ...]]]" = OrderedDict()
         self._prep_version = 0
-        self._last_verified_fid = -1
         self._last_pair_key: Tuple[int, int] = (-1, -1)
         self._last_pair_res: Tuple[bool, bool, bool] = (False, False, False)
-        self._lb_locked = False
-        self._lb_bar_h = 0
-        self._lb_seen = -1
+        self._lb_locked, self._lb_bar_h, self._lb_seen = False, 0, -1
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._executor.shutdown(wait=True, cancel_futures=True)
 
     def _maybe_update_letterbox(self, frame: np.ndarray) -> None:
-        """Detect symmetric letterbox bars once on the first two non-black frames."""
-        if self._lb_locked:
-            return
-        # Skip pure fade-to-black frames before locking
-        if int(frame[0, ::16, ::16, :].max()) <= 35:
+        if self._lb_locked or int(frame[0, ::16, ::16, :].max()) <= 35:
             return
         bh = detect_letterbox_bar_h(frame)
         if bh == self._lb_seen:
             self._lb_locked = True
             if bh > 0 and bh != self._lb_bar_h:
                 self._lb_bar_h = bh
-                tile_h = (self.out_h + 63) // 64
-                _, ny0, ny1, nx0, nx1 = compute_subtitle_roi(
-                    self.out_h, self.out_w, tile_h, bar_h=bh
-                )
-                if ny0 != self.y0 or ny1 != self.y1 or nx0 != self.x0 or nx1 != self.x1:
+                _, ny0, ny1, nx0, nx1 = compute_subtitle_roi(self.out_h, self.out_w, (self.out_h + 63) // 64, bar_h=bh)
+                if (ny0, ny1, nx0, nx1) != (self.y0, self.y1, self.x0, self.x1):
                     self.y0, self.y1, self.x0, self.x1 = ny0, ny1, nx0, nx1
-                    self._raw_cache.clear()
-                    self._strict_cache.clear()
-                    self._soft_strict_cache.clear()
-                    self._verified_core.clear()
-                    self._prep_cache.clear()
+                    self._roi_epoch += 1
+                    self._prev_small = None
+                    self._prev_roi_shape = (0, 0)
+                    self._prev_det_res = (None, [])
+                    self._last_pair_key = (-1, -1)
+                    self._last_pair_res = (False, False, False)
+                    for fut in self._det_futures.values():
+                        fut.cancel()
+                    for cache in (self._det_futures, self._raw_cache, self._confirmed_boxes, self._pair_meta, self._prep_cache):
+                        cache.clear()
         else:
             self._lb_seen = bh
 
-    def _store_verified(self, fid: int, core_h: np.ndarray, mode: str) -> None:
-        self._verified_core[fid] = (core_h, mode)
-        self._verified_core.move_to_end(fid)
-        if len(self._verified_core) > SUB_RAW_CACHE_MAX:
-            self._verified_core.popitem(last=False)
+    def _run_det_worker(self, roi_u8: np.ndarray, roi_h: int, roi_w: int, roi_epoch: int) -> _DetResult:
+        det = self._detector
+        if det is None or det._disabled:
+            return (None, [])
+        small = roi_u8[0, ::4, ::4, :].astype(np.int16)
+        if (
+            self._prev_roi_epoch == roi_epoch
+            and self._prev_small is not None
+            and self._prev_roi_shape == (roi_h, roi_w)
+            and float(np.abs(small - self._prev_small).mean()) < _DIFF_SKIP_THRESH
+        ):
+            return self._prev_det_res
+        prob = det.infer(roi_u8)
+        boxes = _extract_det_boxes(prob, roi_u8, roi_h, roi_w, self.out_h) if prob is not None else []
+        self._prev_roi_epoch = roi_epoch
+        self._prev_small, self._prev_roi_shape, self._prev_det_res = small, (roi_h, roi_w), (prob, boxes)
+        return self._prev_det_res
 
-    def _classify_frame_mode(self, frame: np.ndarray, core_h: np.ndarray, added_frac: float) -> str:
-        if added_frac >= 0.05:
-            return "soft"
-        sub_step = 1 if self.out_h < 600 else 2
-        patch_h = frame[0, self.y0 : self.y1 : sub_step, self.x0 : self.x1 : sub_step, :]
-        return _classify_sub_mode(patch_h, core_h, added_frac)
+    def _submit_det(self, fid: int, frame: np.ndarray) -> Optional[Future[_DetResult]]:
+        if self._closed or self._detector is None or self._detector._disabled:
+            return None
+        roi_u8 = np.ascontiguousarray(frame[:, self.y0 : self.y1, self.x0 : self.x1, :])
+        fut = self._executor.submit(
+            self._run_det_worker, roi_u8, self.y1 - self.y0, self.x1 - self.x0, self._roi_epoch
+        )
+        self._det_futures[fid] = fut
+        return fut
 
-    def get_raw_sub(self, fid: int, frame: np.ndarray) -> RawSubResult:
+    def observe(self, fid: int, frame: np.ndarray) -> None:
+        """Submit frame ROI to the async CPU detector for 5-frame lookahead."""
+        if self._closed or fid < 0:
+            return
+        if fid in self._obs_frames:
+            if fid not in self._det_futures and fid not in self._raw_cache:
+                self._submit_det(fid, frame)
+            return
+        self._maybe_update_letterbox(frame)
+        self._obs_order.append(fid)
+        self._obs_frames[fid] = frame
+        if len(self._obs_frames) > _OBS_MAX:
+            old_fid, _ = self._obs_frames.popitem(last=False)
+            for d in (self._det_futures, self._raw_cache, self._confirmed_boxes, self._pair_meta):
+                d.pop(old_fid, None)
+        self._submit_det(fid, frame)
+
+    def _get_raw(self, fid: int, frame: Optional[np.ndarray] = None) -> _DetResult:
         cached = self._raw_cache.get(fid)
         if cached is not None:
             self._raw_cache.move_to_end(fid)
             return cached
-        res = detect_single_frame_sub_core(
-            frame, self.y0, self.y1, self.x0, self.x1, self.out_h, strict=False
-        )
+        fut = self._det_futures.get(fid)
+        if fut is None:
+            if frame is None:
+                frame = self._obs_frames.get(fid)
+            if frame is None:
+                return (None, [])
+            self.observe(fid, frame)
+            fut = self._det_futures.get(fid)
+            if fut is None:
+                return (None, [])
+        try:
+            res = fut.result()
+        except Exception as exc:
+            sys.stderr.write(f"Subtitle detector worker failed; hardsub guard disabled ({exc})\n")
+            if self._detector is not None:
+                self._detector._disabled = True
+            self._detector = None
+            for pending in self._det_futures.values():
+                pending.cancel()
+            self._det_futures.clear()
+            res = (None, [])
         self._raw_cache[fid] = res
-        if len(self._raw_cache) > SUB_RAW_CACHE_MAX:
+        if len(self._raw_cache) > _OBS_MAX:
             self._raw_cache.popitem(last=False)
         return res
 
-    def passes_strict_sub(self, fid: int, frame: np.ndarray) -> bool:
-        cached = self._strict_cache.get(fid)
-        if cached is not None:
-            self._strict_cache.move_to_end(fid)
-            return cached
-        c_s, _, _ = detect_single_frame_sub_core(
-            frame, self.y0, self.y1, self.x0, self.x1, self.out_h, strict=True
-        )
-        ok = c_s is not None
-        self._strict_cache[fid] = ok
-        if len(self._strict_cache) > SUB_RAW_CACHE_MAX:
-            self._strict_cache.popitem(last=False)
-        return ok
+    def _neighbor_fids(self, fid: int) -> Tuple[List[int], List[int]]:
+        order = list(self._obs_order)
+        if fid not in order:
+            return [], []
+        idx = order.index(fid)
+        return [order[j] for j in (idx - 1, idx - 2) if j >= 0], [order[j] for j in (idx + 1, idx + 2) if j < len(order)]
 
-    def get_strict_soft_sub(self, fid: int, frame: np.ndarray) -> Optional[np.ndarray]:
-        if fid in self._soft_strict_cache:
-            self._soft_strict_cache.move_to_end(fid)
-            return self._soft_strict_cache[fid]
-        res = detect_single_frame_soft_strict(
-            frame, self.y0, self.y1, self.x0, self.x1, self.out_h
-        )
-        self._soft_strict_cache[fid] = res
-        if len(self._soft_strict_cache) > SUB_RAW_CACHE_MAX:
-            self._soft_strict_cache.popitem(last=False)
-        return res
+    def _resolve_consensus(self, fid: int, frame: np.ndarray) -> List[DetBox]:
+        """5-frame temporal consensus: persistence filter + 1-frame dropout bridge."""
+        if fid in self._confirmed_boxes:
+            return self._confirmed_boxes[fid]
+        _, raw_boxes = self._get_raw(fid, frame)
+        prevs, nexts = self._neighbor_fids(fid)
+        neighbors = prevs + nexts
+        confirmed: List[DetBox] = []
+        if not neighbors:
+            confirmed = [b for b in raw_boxes if b.peak >= 0.75]
+        else:
+            for b in raw_boxes:
+                group = [b]
+                for nfid in neighbors:
+                    nf = self._obs_frames.get(nfid)
+                    if nf is None:
+                        continue
+                    for nb in self._get_raw(nfid, nf)[1]:
+                        iou, ov = _box_iou(b, nb)
+                        if iou >= 0.50 or ov >= 0.65:
+                            ncc, gncc, _, _, _ = _box_pixel_match(frame, nf, b, self.y0, self.x0)
+                            if _is_same_text_content(ncc, gncc):
+                                group.append(nb)
+                                break
+                if len(group) >= 2:
+                    confirmed.append(_merge_boxes(group, carried=False))
+            if prevs and nexts:
+                pf, nf = self._obs_frames.get(prevs[0]), self._obs_frames.get(nexts[0])
+                if pf is not None and nf is not None:
+                    for pb in self._get_raw(prevs[0], pf)[1]:
+                        if any(_box_iou(pb, cb)[0] >= 0.40 for cb in confirmed):
+                            continue
+                        for nb in self._get_raw(nexts[0], nf)[1]:
+                            iou, ov = _box_iou(pb, nb)
+                            if iou >= 0.55 or ov >= 0.70:
+                                ncc_p, gncc_p, _, _, _ = _box_pixel_match(frame, pf, pb, self.y0, self.x0)
+                                ncc_n, gncc_n, _, _, _ = _box_pixel_match(frame, nf, nb, self.y0, self.x0)
+                                if _is_same_text_content(ncc_p, gncc_p) or _is_same_text_content(ncc_n, gncc_n):
+                                    confirmed.append(_merge_boxes([pb, nb], carried=True))
+                                    break
+        self._confirmed_boxes[fid] = confirmed
+        if len(self._confirmed_boxes) > _OBS_MAX:
+            self._confirmed_boxes.popitem(last=False)
+        return confirmed
 
-    def verify_subtitle_pair(
-        self, fid0: int, f0: np.ndarray, fid1: int, f1: np.ndarray
-    ) -> Tuple[bool, bool, bool]:
+    def _carry_missing(self, src_boxes: List[DetBox], dst_boxes: List[DetBox], f0: np.ndarray, f1: np.ndarray) -> bool:
+        """Carry raw-detected boxes across a 1-frame detector miss (strict max_carry=1)."""
+        carried = False
+        for b in list(src_boxes):
+            if b.carried:
+                continue
+            if not any(_box_iou(b, db)[0] >= 0.40 or _box_iou(b, db)[1] >= 0.55 for db in dst_boxes):
+                ncc, gncc, _, _, _ = _box_pixel_match(f0, f1, b, self.y0, self.x0)
+                if _is_same_text_content(ncc, gncc):
+                    dst_boxes.append(DetBox(b.y0, b.y1, b.x0, b.x1, b.ky0, b.ky1, b.kx0, b.kx1, b.peak, carried=True))
+                    carried = True
+        return carried
+
+    def verify_subtitle_pair(self, fid0: int, f0: np.ndarray, fid1: int, f1: np.ndarray) -> Tuple[bool, bool, bool]:
+        """Verify subtitle presence across (fid0, fid1) with content-verified anti-half-erase."""
         pair_key = (fid0, fid1)
         if pair_key == self._last_pair_key:
             return self._last_pair_res
+        self.observe(fid0, f0)
+        self.observe(fid1, f1)
+        boxes0 = list(self._resolve_consensus(fid0, f0))
+        boxes1 = list(self._resolve_consensus(fid1, f1))
 
-        self._maybe_update_letterbox(f0)
-        if not self._lb_locked:
-            self._maybe_update_letterbox(f1)
+        if self._carry_missing(boxes0, boxes1, f0, f1):
+            self._confirmed_boxes[fid1] = boxes1
+        if self._carry_missing(boxes1, boxes0, f0, f1):
+            self._confirmed_boxes[fid0] = boxes0
 
-        core0, _, _ = self.get_raw_sub(fid0, f0)
-        core1, _, _ = self.get_raw_sub(fid1, f1)
+        use0, use1 = len(boxes0) > 0, len(boxes1) > 0
+        same_sub = is_fade = False
+        if use0 and use1:
+            matched = 0
+            for b0 in boxes0:
+                best_b1 = max(boxes1, key=lambda b1: max(_box_iou(b0, b1)[0], 0.85 * _box_iou(b0, b1)[1]))
+                iou, ov = _box_iou(b0, best_b1)
+                if max(iou, 0.85 * ov) >= 0.55:
+                    ncc, gncc, _, med_d, shift = _box_pixel_match(f0, f1, b0, self.y0, self.x0)
+                    if _is_same_text_content(ncc, gncc):
+                        matched += 1
+                        if ncc >= 0.80 and med_d >= 3.0 and shift >= 2.5:
+                            is_fade = True
+            same_sub = matched > 0 and matched >= min(len(boxes0), len(boxes1))
 
-        if core0 is not None and core1 is not None:
-            inter = int((core0 & core1).sum())
-            union = int((core0 | core1).sum())
-            min_c = min(int(core0.sum()), int(core1.sum()))
-            if (inter / max(1, union)) >= 0.45 or (inter / max(1, min_c)) >= 0.60:
-                c0_c, c1_c, added = _complete_same_band_soft(
-                    f0, f1, core0, core1, self.y0, self.y1, self.x0, self.x1, self.out_h
-                )
-                assert c1_c is not None
-                m0 = self._classify_frame_mode(f0, c0_c, added)
-                m1 = self._classify_frame_mode(f1, c1_c, added)
-                mode = "soft" if (m0 == "soft" or m1 == "soft") else "outlined"
-                self._store_verified(fid0, c0_c, mode)
-                self._store_verified(fid1, c1_c, mode)
-                use0, use1, same_sub = True, True, True
-                self._last_verified_fid = fid1
-            else:
-                use0 = fid0 == self._last_verified_fid
-                if use0 and fid0 not in self._verified_core:
-                    c0_s, _, add0 = _complete_same_band_soft(
-                        f0, None, core0, None, self.y0, self.y1, self.x0, self.x1, self.out_h
-                    )
-                    self._store_verified(fid0, c0_s, self._classify_frame_mode(f0, c0_s, add0))
-                use1 = self.passes_strict_sub(fid1, f1)
-                if use1:
-                    c1_s, _, add1 = _complete_same_band_soft(
-                        f1, None, core1, None, self.y0, self.y1, self.x0, self.x1, self.out_h
-                    )
-                    self._store_verified(fid1, c1_s, self._classify_frame_mode(f1, c1_s, add1))
-                same_sub = False
-                self._last_verified_fid = fid1 if use1 else -1
-        elif core0 is not None:
-            # Check if f1 still holds the same outline-free subtitle over a bright background
-            c_soft = detect_pair_soft_sub_core(
-                f0, f1, self.y0, self.y1, self.x0, self.x1, self.out_h
-            )
-            matched_soft = False
-            if c_soft is not None:
-                inter_s = int((core0 & c_soft).sum())
-                min_s = min(int(core0.sum()), int(c_soft.sum()))
-                if (inter_s / max(1, min_s)) >= 0.35:
-                    self._store_verified(fid0, core0 | c_soft, "soft")
-                    self._store_verified(fid1, c_soft, "soft")
-                    use0, use1, same_sub = True, True, True
-                    self._last_verified_fid = fid1
-                    matched_soft = True
-            if not matched_soft:
-                use0 = (fid0 == self._last_verified_fid) or self.passes_strict_sub(fid0, f0)
-                if use0 and fid0 not in self._verified_core:
-                    c0_s, _, add0 = _complete_same_band_soft(
-                        f0, None, core0, None, self.y0, self.y1, self.x0, self.x1, self.out_h
-                    )
-                    self._store_verified(fid0, c0_s, self._classify_frame_mode(f0, c0_s, add0))
-                use1, same_sub = False, False
-                self._last_verified_fid = -1
-        elif core1 is not None:
-            # Check if f0 already held the same outline-free subtitle over a bright background
-            c_soft = detect_pair_soft_sub_core(
-                f0, f1, self.y0, self.y1, self.x0, self.x1, self.out_h
-            )
-            matched_soft = False
-            if c_soft is not None:
-                inter_s = int((core1 & c_soft).sum())
-                min_s = min(int(core1.sum()), int(c_soft.sum()))
-                if (inter_s / max(1, min_s)) >= 0.35:
-                    self._store_verified(fid0, c_soft, "soft")
-                    self._store_verified(fid1, core1 | c_soft, "soft")
-                    use0, use1, same_sub = True, True, True
-                    self._last_verified_fid = fid1
-                    matched_soft = True
-            if not matched_soft:
-                use0 = (fid0 == self._last_verified_fid) and (fid0 in self._verified_core)
-                use1 = self.passes_strict_sub(fid1, f1)
-                if use1:
-                    c1_s, _, add1 = _complete_same_band_soft(
-                        f1, None, core1, None, self.y0, self.y1, self.x0, self.x1, self.out_h
-                    )
-                    self._store_verified(fid1, c1_s, self._classify_frame_mode(f1, c1_s, add1))
-                same_sub = False
-                self._last_verified_fid = fid1 if use1 else -1
-        else:
-            # Both frames missed Path A -> try Stage 2b standalone outline-free detector
-            c_soft = detect_pair_soft_sub_core(
-                f0, f1, self.y0, self.y1, self.x0, self.x1, self.out_h
-            )
-            if c_soft is not None:
-                self._store_verified(fid0, c_soft, "soft")
-                self._store_verified(fid1, c_soft, "soft")
-                use0, use1, same_sub = True, True, True
-                self._last_verified_fid = fid1
-            else:
-                use0 = (fid0 == self._last_verified_fid) and (fid0 in self._verified_core)
-                c1_strict = self.get_strict_soft_sub(fid1, f1)
-                if c1_strict is not None:
-                    self._store_verified(fid1, c1_strict, "soft")
-                    use1 = True
-                    self._last_verified_fid = fid1
-                else:
-                    use1 = False
-                    self._last_verified_fid = -1
-                same_sub = False
+        if same_sub:
+            for a, b in ((fid0, fid1), (fid1, fid0)):
+                peers, f_flag = self._pair_meta.get(a, ([], False))
+                self._pair_meta[a] = ((peers + [b])[-2:] if b not in peers else peers, f_flag or is_fade)
 
-        self._last_pair_key = pair_key
-        self._last_pair_res = (use0, use1, same_sub)
+        self._last_pair_key, self._last_pair_res = pair_key, (use0, use1, same_sub)
         return use0, use1, same_sub
 
-    def get_prepared_sub(
-        self, fid: int, frame: np.ndarray, use_sub: bool
-    ) -> Tuple[np.ndarray, np.ndarray, Optional[PreparedSub]]:
+    def get_prepared_sub(self, fid: int, frame: np.ndarray, use_sub: bool) -> PreparedSubResult:
+        """Return cache-coherent (clean_frame, gpu_mask, PreparedSub) for fid."""
         if not use_sub:
             return frame, self.zero_gpu_mask, None
+        boxes = self._confirmed_boxes.get(fid)
+        if not boxes:
+            return frame, self.zero_gpu_mask, None
 
-        ver = self._verified_core.get(fid)
-        if ver is not None:
-            core_h, mode = ver
-            dark_h: Optional[np.ndarray] = None
-        else:
-            core_h, dark_h, _ = self.get_raw_sub(fid, frame)
-            if core_h is None:
-                return frame, self.zero_gpu_mask, None
-            mode = self._classify_frame_mode(frame, core_h, 0.0)
-
+        sig = tuple((b.y0, b.y1, b.x0, b.x1) for b in boxes)
         cached = self._prep_cache.get(fid)
-        if cached is not None:
-            cached_res, cached_core, cached_mode = cached
-            if cached_mode == mode and cached_core.shape == core_h.shape:
-                inter = int((cached_core & core_h).sum())
-                union = int((cached_core | core_h).sum())
-                if (inter / max(1, union)) >= 0.95:
-                    self._prep_cache.move_to_end(fid)
-                    return cached_res
+        if cached is not None and cached[1] == sig:
+            self._prep_cache.move_to_end(fid)
+            return cached[0]
+
+        prob, _ = self._get_raw(fid, frame)
+        peer_fids, is_fade = self._pair_meta.get(fid, ([], False))
+        peers = [self._obs_frames[pf] for pf in peer_fids if pf in self._obs_frames]
+        _, nexts = self._neighbor_fids(fid)
+        if nexts and nexts[0] not in peer_fids:
+            nf = self._obs_frames.get(nexts[0])
+            if nf is not None:
+                nboxes = self._resolve_consensus(nexts[0], nf)
+                if nboxes and any(max(_box_iou(boxes[0], nb)[0], 0.85 * _box_iou(boxes[0], nb)[1]) >= 0.55 for nb in nboxes):
+                    ncc, gncc, _, med_d, shift = _box_pixel_match(frame, nf, boxes[0], self.y0, self.x0)
+                    if _is_same_text_content(ncc, gncc):
+                        if ncc >= 0.80 and med_d >= 3.0 and shift >= 2.5:
+                            is_fade = True
+                        else:
+                            peers.append(nf)
 
         self._prep_version += 1
         res = prepare_clean_subtitle_frame(
-            frame,
-            core_h,
-            dark_h,
-            self.y0,
-            self.y1,
-            self.x0,
-            self.x1,
-            self.out_h,
-            self.out_w,
-            mode=mode,
-            version=self._prep_version,
+            frame, boxes, prob, self.y0, self.y1, self.x0, self.x1,
+            self.out_h, self.out_w, peer_frames=peers, is_fade=is_fade, version=self._prep_version,
         )
-        self._prep_cache[fid] = (res, core_h, mode)
+        self._prep_cache[fid] = (res, sig)
         self._prep_cache.move_to_end(fid)
         if len(self._prep_cache) > SUB_PREP_CACHE_MAX:
             self._prep_cache.popitem(last=False)

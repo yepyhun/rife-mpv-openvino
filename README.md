@@ -35,11 +35,11 @@ Real-time RIFE v4.25 anime frame interpolation for `mpv` on Intel Arc / OpenVINO
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ Full-Res Subpixel Alpha-Matte Hardsub Engine + GPU Formula B        │
-  │   1. Temporal-verified 2-line detector + full-res punctuation/dash  │
+  │ Neural PP-OCRv5 Hardsub Engine + GPU Formula B                      │
+  │   1. Async PP-OCRv5_mobile_det (CPU) + 5-frame temporal lookahead   │
   │   2. Phase-exact half-res sparse 4-dir IDW + 4-pass Jacobi plate    │
   │   3. Branch-validity-gated OpenVINO GPU Formula B disocclusion      │
-  │   4. Verbatim glyph core + 2-frame stabilized luma alpha-matte rim  │
+  │   4. Ink-exact stroke/outline + Porter-Duff inverse alpha-matte AA  │
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
@@ -47,8 +47,8 @@ Real-time RIFE v4.25 anime frame interpolation for `mpv` on Intel Arc / OpenVINO
   │   ├─ Split & cached /encode (LRU) + 0.5x flow + time-symmetric swap │
   │   │    • <=720p: split rife_v4.25_heavy directly as Tier 1 (64-pad) │
   │   │    • >720p:  split rife_v4.25_lite Tier 1 + split heavy Tier 2  │
-  │   └─ Post-check thread (4-ch 16x16->max GPU err_tiles, all rows):   │
-  │        blend_err, warp_err (0.12 Weber), kin_err, disp_px           │
+  │   └─ Post-check thread (5-ch 16x16->max GPU err_tiles, all rows):   │
+  │        blend/warp_err (0.12 Weber), kin_err, disp_px, raw_blend_err │
   └──────────────────────────┬──────────────────────────────────────────┘
                              ▼
   ┌─────────────────────────────────────────────────────────────────────┐
@@ -73,17 +73,18 @@ In anime animated on-2s or on-3s, each unique 24p drawing is referenced across m
 - **Flow + Warp + Telemetry graph (`THROUGHPUT`, FP16, 4-stream `AsyncInferQueue`):** consumes the cached FP16 feature maps directly. On `<=720p` sources, split-`/encode` `rife_v4.25_heavy` runs directly as Tier 1 (eliminating moderate background/wall drag with ~2.8 ms delta vs. `lite`); on `>720p` sources, split `lite` runs as Tier 1 with split `heavy` as a ~3.5× faster Tier-2 fallback.
 - **Time-symmetric input swap (`frac > 0.5`):** swaps `(img0, img1)` and evaluates `1 - frac` at zero extra GPU cost, keeping RIFE v4.25 inside its cleaner `[0, 0.5]` regime and reducing residual static-wall drift on late-span timestamps by 2.4–3.5×.
 
-### 3. 4-Channel Dark-OLED Weber + Kinematic GPU `err_tiles` Routing
-Rather than downloading full-resolution warp buffers to CPU for quality checks, the Tier-1 OpenVINO graph computes a 4-channel per-64×64-tile telemetry tensor (`[1, 4, tile_h, tile_w]` FP32, `16×16 avg_pool → 4×4 max_pool`, ~0.26 ms @ 720p / ~0.74 ms @ 1080p) directly on GPU:
+### 3. 5-Channel Dark-OLED Weber + Kinematic GPU `err_tiles` Routing
+Rather than downloading full-resolution warp buffers to CPU for quality checks, the Tier-1 OpenVINO graph computes a 5-channel per-64×64-tile telemetry tensor (`[1, 5, tile_h, tile_w]` FP32, `16×16 avg_pool → 4×4 max_pool`, ~0.26 ms @ 720p / ~0.74 ms @ 1080p) directly on GPU:
 - `ch0 = blend_err`, `ch1 = warp_err`: dark-OLED Weber normalization (`max(0, |w0 - w1| - 0.010) / max(0.12, lmax)`) excluding subtitle disocclusions.
 - `ch2 = kin_err`: blend-weighted, 100% pan-invariant kinematic flow disagreement `||(1 - t)*f0 + t*f1||` in native output pixels (zero on clean static backgrounds and clean camera pans; spikes on occlusion tears and wall drag).
 - `ch3 = disp_px`: blend-weighted implied local pixel displacement `||f1 - f0||` in native output pixels.
+- `ch4 = raw_blend_err`: un-Weber-normalized `|w0 - w1| * blend_weight` (evaluated above the subtitle ROI) to catch bright-scene large-displacement limb/hair/eye teleports and smears without affecting smooth camera pans.
 
 A dedicated post-check thread evaluates **all tile rows** with kinematic gating (so bright sparkles, pans, and smooth fades never false-trigger), bypassing extreme local discontinuities (e.g., off-screen limb teleports or 150 px drops) to the nearest crisp original frame and routing moderate 1080p occlusions to split Tier-2 `heavy`.
 
-### 4. Full-Res Subpixel Alpha-Matte Hardsub Protection and Branch-Gated GPU Formula B
-1. **Stage A — Zero-False-Positive Detector + Full-Res Punctuation Recovery:** Scans the lower ROI (`y = 70%..99%`) with a `0.03 ms` quarter-res early exit, filters out large bright surfaces via morphological erosion, verifies pairwise temporal overlap (`same_sub`), and refines white glyph cores at native resolution via geodesic dilation plus thin punctuation/em-dash (`—`) recovery.
-2. **Stage B — Phase-Exact Clean Plate:** Extracts a thickness-adaptive full-res outline + drop-shadow shell, requires all 4 subpixels of a half-res anchor cell to lie cleanly outside the outline (zero outline bleed into bright fades), fills masked pixels via sparse 4-directional `1/d²` IDW + 4-pass Jacobi diffusion, and writes strictly inside the full-res outline + AA rim (zero leftover dark stencil caps).
+### 4. Neural PP-OCRv5 Hardsub Protection, Porter-Duff AA Compositing, and GPU Formula B
+1. **Stage A — Async Neural Detector + 5-Frame Temporal Lookahead:** Runs OpenVINO CPU `PP-OCRv5_mobile_det` (`ppocrv5_mobile_det.onnx`, 4.6 MB, Apache-2.0) asynchronously on a tight letterbox-aware lower ROI with a 5-frame temporal lookahead window and content-verified subtitle swap/disappear tracking, eliminating background, face, and eye over-masking.
+2. **Stage B — Phase-Exact Clean Plate:** Extracts an ink-exact stroke and true-color outline shell, requires clean anchor pixels outside the outline, fills masked pixels via sparse 4-directional `1/d²` IDW + 4-pass Jacobi diffusion, and writes strictly inside the full-res stroke + AA rim.
 3. **Stage C — Branch-Validity-Gated GPU Formula B Disocclusion Blend:** Warps both half-res subtitle masks (`m0`, `m1`) using the exact same optical flow grid to obtain `wm0, wm1 ∈ [0, 1]` and gates each disocclusion push by branch validity (`v0 = clamp((mask - 0.05) * 6.67, 0, 1)`, `v1 = clamp((1 - mask - 0.05) * 6.67, 0, 1)`), preventing Formula B from selecting unconstrained near-zero-weight flow branches at small `t`:
 
 ```text
@@ -94,7 +95,7 @@ mask_eff = mask_src
 out = w0 * mask_eff + w1 * (1 - mask_eff)
 ```
 
-4. **Stage D — Two-Frame Stabilized Scalar-Luma Alpha Matte:** Copies white glyph cores + inner solid outline verbatim from the nearest source frame, and solves the exact scalar BT.601 luma alpha matte `α = (Y_B - Y_I - 2) / max(Y_B - Y_ol - 2, 8)` along the outer outline + anti-aliased drop-shadow rim, stabilized via observability-gated temporal minimum across `(f0, f1)` when `same_sub` holds. This eliminates Copy↔RIFE outline strobing on bright glowing backgrounds while letting moving hair/cloth glide cleanly underneath.
+4. **Stage D — Ink-Exact Porter-Duff Inverse Alpha-Matte AA Compositing:** Extracts true foreground ink and outline colors inside the detected text boxes and solves continuous Porter-Duff inverse alpha-matte compositing along anti-aliased glyph and outline edges. This eliminates 6 Hz outline edge shimmer while letting moving hair and backgrounds glide cleanly underneath.
 
 ---
 
@@ -164,11 +165,11 @@ cd rife-mpv-openvino
 # Optional alternative (Python packaging): install CLI & rife_mpv into a venv/site-packages
 # pip install .
 
-# 2. Download and SHA-256 verify official AmusementClub vs-mlrt RIFE v4.25 ONNX models
+# 2. Download and SHA-256 verify RIFE v4.25 (AmusementClub vs-mlrt) and PP-OCRv5_mobile_det (4.6 MB, Apache-2.0) ONNX models
 ./scripts/download-models.sh
 ```
 
-To install only the lightweight model without Tier-2 heavy fallback, pass `./scripts/download-models.sh --lite-only`.
+To install only the lightweight RIFE model alongside `ppocrv5_mobile_det.onnx` without Tier-2 heavy fallback, pass `./scripts/download-models.sh --lite-only`.
 
 Add the keybindings from [mpv/input.conf.example](mpv/input.conf.example) to `~/.config/mpv/input.conf` (the installer never modifies your existing `mpv.conf` or `input.conf`):
 
@@ -221,7 +222,7 @@ rife-anime-play --buffer-secs=20 episode.mkv
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `RIFE_MODEL_DIR` | `${XDG_DATA_HOME:-~/.local/share}/rife-openvino` | Directory containing `rife_v4.25_lite.onnx` and `rife_v4.25_heavy.onnx` |
+| `RIFE_MODEL_DIR` | `${XDG_DATA_HOME:-~/.local/share}/rife-openvino` | Directory containing `rife_v4.25_lite.onnx`, `rife_v4.25_heavy.onnx`, and `ppocrv5_mobile_det.onnx` |
 | `RIFE_CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/rife-openvino` | OpenVINO compiled GPU blob cache directory |
 | `RIFE_VAAPI_DEV` | `/dev/dri/renderD128` | DRM render node for FFmpeg VA-API decode and `hevc_vaapi` encode |
 | `RIFE_MPV_BIN` | `mpv` (from `PATH`) | Override `mpv` executable path |
@@ -233,7 +234,7 @@ rife-anime-play --buffer-secs=20 episode.mkv
 
 - **Linux + Intel OpenVINO GPU + VA-API target:** This pipeline is built and tested specifically for Intel integrated/discrete GPUs on Linux using OpenVINO GPU and VA-API (`hevc_vaapi`). NVIDIA and AMD users are better served by TensorRT / `vs-mlrt` or `rife-ncnn-vulkan`.
 - **Extreme fast-action cuts cannot be invented by optical flow:** Discontinuous jumps (large unoccluded limb/weapon swings, smear frames, hard scene cuts) exceed what two-frame optical flow can reconstruct cleanly. `rife-anime-play` intentionally bypasses those frames with crisp originals (`cut_bypasses` / `extreme_bypasses`) rather than emitting warped artifacts.
-- **Hardsub detector scope:** The 3-stage detector targets standard high-contrast light-fill + dark-outline fansubs in the lower 30% of the frame. Translucent, gradient-filled, or unoutlined stylized typesetting/signs are intentionally ignored to avoid false positives on bright anime artwork.
+- **Hardsub detector scope:** The neural `PP-OCRv5_mobile_det` hardsub engine targets burned-in dialogue subtitles (both outlined and outline-free) inside a tight letterbox-aware lower ROI while avoiding false positives on upper-frame artwork, faces, and stylized background signs.
 - **Shader pairing on low-bitrate streams:** During active RIFE playback, keep post-processing lightweight (`CAS-scaled.glsl` + `spline36`, ~0.5 ms GPU) rather than stacking heavy neural restoration shaders that compete for the same iGPU memory bandwidth and power budget.
 
 ---
@@ -267,6 +268,7 @@ pyproject.toml                 PEP 621 package metadata & rife-anime-play entry 
 
 - **RIFE (Real-Time Intermediate Flow Estimation):** Megvii Research / Zhewei Huang et al. ([hzwer/ECCV2022-RIFE](https://github.com/hzwer/ECCV2022-RIFE))
 - **Pre-exported ONNX weights (`rife_v4.25_lite`, `rife_v4.25_heavy`):** AmusementClub ([AmusementClub/vs-mlrt](https://github.com/AmusementClub/vs-mlrt))
+- **Neural hardsub text detector (`PP-OCRv5_mobile_det`, Apache-2.0):** PaddlePaddle ([PaddlePaddle/PP-OCRv5_mobile_det_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx))
 - **Inference & Playback Stack:** Intel OpenVINO, FFmpeg (VA-API), `mpv`
 - **Optional third-party `mpv` shaders referenced in presets:** `CAS-scaled.glsl` (AMD FidelityFX CAS port), `CuNNy` (funnyplanter), `Anime4K` (bloc97)
 
